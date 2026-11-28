@@ -510,6 +510,11 @@
             </intent-filter>
         </receiver>
 
+        <receiver
+            android:name=".core.notification.SmsStatusReceiver"
+            android:enabled="true"
+            android:exported="false" />
+
         <service
             android:name=".core.background.BackgroundRunService"
             android:enabled="true"
