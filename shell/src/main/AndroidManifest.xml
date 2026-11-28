@@ -89,6 +89,7 @@
 
     
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.TURN_SCREEN_ON" />
 
     
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
@@ -353,6 +354,12 @@
                 <action android:name="com.webtoapp.bridge.SCHEDULED_NOTIFICATION" />
             </intent-filter>
         </receiver>
+
+        <!-- SmsStatusReceiver: sent/delivered results of SmsSender (explicit PendingIntent broadcast). -->
+        <receiver
+            android:name=".core.notification.SmsStatusReceiver"
+            android:enabled="true"
+            android:exported="false" />
 
         
         <provider
