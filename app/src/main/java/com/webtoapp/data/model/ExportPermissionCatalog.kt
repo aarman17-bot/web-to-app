@@ -322,6 +322,7 @@ object ExportPermissionCatalog {
         // Install-time companions the shell already exposes, each as its own row.
         normal("WAKE_LOCK", ExportPermGroup.SYSTEM, 1,
             legacy = { it.wakeLock }, reasonKeys = setOf("wakeLock")),
+        normal("TURN_SCREEN_ON", ExportPermGroup.SYSTEM, 27),
         normal("RECEIVE_BOOT_COMPLETED", ExportPermGroup.SYSTEM, 1,
             legacy = { it.bootCompleted }, reasonKeys = setOf("bootCompleted")),
         normal("VIBRATE", ExportPermGroup.SYSTEM, 1, legacy = { it.vibration }),
