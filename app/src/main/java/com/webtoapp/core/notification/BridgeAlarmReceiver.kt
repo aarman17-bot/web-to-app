@@ -401,7 +401,8 @@ class BridgeAlarmReceiver : BroadcastReceiver() {
             channelId: String = DEFAULT_CHANNEL_ID,
             deepLink: String = "",
             playSound: Boolean = true,
-            timeoutMs: Long = 0L
+            timeoutMs: Long = 0L,
+            fullScreen: Boolean = false
         ): Boolean {
             return try {
 
@@ -476,6 +477,12 @@ class BridgeAlarmReceiver : BroadcastReceiver() {
                     .setAutoCancel(true)
                     .setContentIntent(pendingIntent)
                     .setPriority(priority)
+                    .apply {
+                        if (fullScreen) {
+                            setCategory(NotificationCompat.CATEGORY_ALARM)
+                            setFullScreenIntent(pendingIntent, true)
+                        }
+                    }
                     .apply { if (timeoutMs > 0L) setTimeoutAfter(timeoutMs) }
                     .build()
 
@@ -572,7 +579,7 @@ class BridgeAlarmReceiver : BroadcastReceiver() {
             val posted = if (hide || isRetry) true else postNotification(
                 context, title, smsNote + body, tag,
                 if (useAppSound) SILENT_CHANNEL_ID else channelId,
-                deepLink, playSound, timeoutMs
+                deepLink, playSound, timeoutMs, wakeScreen
             )
             if (posted && wakeScreen && !isRetry) wakeScreenBriefly(context)
             if (posted && useAppSound && file != null) {
