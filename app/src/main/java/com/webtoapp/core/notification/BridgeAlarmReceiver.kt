@@ -61,6 +61,7 @@ class BridgeAlarmReceiver : BroadcastReceiver() {
         private const val WAKE_DURATION_MS = 15_000L
         private const val PLAY_MAX_MS = 25_000L
         const val SILENT_CHANNEL_ID = "app_sound_reminders"
+        private const val WAKE_CHANNEL_ID = "webapp_bridge_wake"
 
         // ---- Reminder channels -------------------------------------------------
         // These ids are permanent. Android keys the user's per-channel settings
@@ -415,7 +416,12 @@ class BridgeAlarmReceiver : BroadcastReceiver() {
                     return false
                 }
 
-                val effectiveChannelId = channelId.ifBlank { DEFAULT_CHANNEL_ID }
+                val baseChannelId = channelId.ifBlank { DEFAULT_CHANNEL_ID }
+                // A full-screen notification needs a HIGH-importance channel. Existing channels keep
+                // their old importance, so a new dedicated channel is used for it.
+                val effectiveChannelId = if (fullScreen && !isManagedChannel(baseChannelId) && baseChannelId != SILENT_CHANNEL_ID) {
+                    WAKE_CHANNEL_ID
+                } else baseChannelId
                 val managed = isManagedChannel(effectiveChannelId) || effectiveChannelId == SILENT_CHANNEL_ID
 
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -425,7 +431,9 @@ class BridgeAlarmReceiver : BroadcastReceiver() {
                         ensureSilentChannel(context)
                     } else {
                         // Legacy behaviour for the default channel and any other id.
-                        val importance = if (playSound) {
+                        val importance = if (fullScreen) {
+                            NotificationManager.IMPORTANCE_HIGH
+                        } else if (playSound) {
                             NotificationManager.IMPORTANCE_DEFAULT
                         } else {
                             NotificationManager.IMPORTANCE_LOW
@@ -463,7 +471,7 @@ class BridgeAlarmReceiver : BroadcastReceiver() {
 
                 val priority = when {
                     !playSound -> NotificationCompat.PRIORITY_LOW
-                    managed -> NotificationCompat.PRIORITY_HIGH
+                    managed || fullScreen -> NotificationCompat.PRIORITY_HIGH
                     else -> NotificationCompat.PRIORITY_DEFAULT
                 }
 
