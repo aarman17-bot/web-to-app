@@ -95,7 +95,34 @@ class WhatsAppAutoService : AccessibilityService() {
         }
         if (!clicked) { job.armed = false; return }
         job.clicked = true
-        handler.postDelayed({ WhatsAppAuto.finish(applicationContext, job.tag, "sent", "") }, 1500L)
+        job.clickedAt = System.currentTimeMillis()
+        handler.postDelayed({ waitForUpload(job, pkg) }, 1500L)
+    }
+
+    /**
+     * Stay in WhatsApp until the sent message has no "pending" (clock) marker any more, i.e. the
+     * image finished uploading; then report "sent" (which returns to the app). Capped so a missed
+     * marker can never keep the job open forever.
+     */
+    private fun waitForUpload(job: WhatsAppAuto.Job, pkg: String) {
+        if (WhatsAppAuto.job !== job) return
+        val waited = System.currentTimeMillis() - job.clickedAt
+        val root = rootInActiveWindow
+        val inWa = root != null && root.packageName?.toString() in WhatsAppAuto.PACKAGES
+        val pending = inWa && hasPending(root, 0)
+        if ((inWa && !pending && waited >= MIN_WAIT_MS) || waited >= MAX_WAIT_MS) {
+            WhatsAppAuto.finish(applicationContext, job.tag, "sent", "")
+            return
+        }
+        handler.postDelayed({ waitForUpload(job, pkg) }, 700L)
+    }
+
+    private fun hasPending(n: AccessibilityNodeInfo?, depth: Int): Boolean {
+        if (n == null || depth > 25) return false
+        val d = n.contentDescription?.toString()?.trim()?.lowercase()
+        if (d != null && d in PENDING_LABELS) return true
+        for (i in 0 until n.childCount) if (hasPending(n.getChild(i), depth + 1)) return true
+        return false
     }
 
     private fun findInput(root: AccessibilityNodeInfo, pkg: String): AccessibilityNodeInfo? {
@@ -131,6 +158,10 @@ class WhatsAppAutoService : AccessibilityService() {
 
     companion object {
         private val SEND_LABELS = setOf("Send", "ارسال", "إرسال", "Enviar")
+        // content descriptions WhatsApp puts on the clock icon of a message that is not sent yet
+        private val PENDING_LABELS = setOf("pending", "sending", "در انتظار", "در حال ارسال", "pendiente", "en attente", "قيد الانتظار")
+        private const val MIN_WAIT_MS = 3_000L
+        private const val MAX_WAIT_MS = 25_000L
     }
 }
 
@@ -146,6 +177,7 @@ object WhatsAppAuto {
         @Volatile var pasteTries = 0
         @Volatile var captionSet = false
         @Volatile var clicked = false
+        @Volatile var clickedAt = 0L
     }
 
     @Volatile var job: Job? = null
@@ -189,7 +221,7 @@ object WhatsAppAuto {
                 else -> return "no_whatsapp"
             }
             val cur = job
-            if (cur != null && System.currentTimeMillis() - cur.startedAt < JOB_TIMEOUT_MS + 5000) return "busy"
+            if (cur != null && (cur.clicked || System.currentTimeMillis() - cur.startedAt < JOB_TIMEOUT_MS + 5000)) return "busy"
             val safeTag = tag.filter { it.isLetterOrDigit() || it == '_' }.take(60).ifEmpty { "wa_${System.currentTimeMillis()}" }
 
             var clipUri: Uri? = null
@@ -226,7 +258,7 @@ object WhatsAppAuto {
             }
             main.postDelayed({
                 val j = job
-                if (j != null && j.tag == safeTag) finish(ctx, safeTag, "failed", "timeout")
+                if (j != null && j.tag == safeTag && !j.clicked) finish(ctx, safeTag, "failed", "timeout")
             }, JOB_TIMEOUT_MS)
             "queued"
         } catch (e: Exception) {
@@ -240,6 +272,7 @@ object WhatsAppAuto {
         if (j == null || j.tag != tag) return
         job = null
         addResult(ctx, tag, status, reason)
+        // "sent" is only reported after the upload finished (see waitForUpload), so returning now is safe.
         try {
             ctx.packageManager.getLaunchIntentForPackage(ctx.packageName)?.let {
                 it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
