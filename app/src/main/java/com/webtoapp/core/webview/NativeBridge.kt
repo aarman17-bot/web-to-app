@@ -1081,6 +1081,120 @@ await WtaDirectory.write('exports/image.png', pngBytes);
         "{}"
     }
 
+    // ---- Academy caller-ID: on-screen card, student list, missed-call follow-up ------------
+
+    /** Student list from the page: {v:1,students:[{n,p,ins,st,tone,left,end,owed}]}. Returns OK:<count> or ERROR:<kind>. */
+    @JavascriptInterface
+    fun setStudentList(json: String): String = try {
+        com.webtoapp.core.notification.AcadStudents.save(context, json)
+    } catch (e: Exception) {
+        "ERROR:" + e.javaClass.simpleName
+    }
+
+    /** Missed-call follow-up list (JSON array: at, key, raw, name, count, done, dial). */
+    @JavascriptInterface
+    fun getMissedCalls(): String = try {
+        com.webtoapp.core.notification.AcadMissed.listJson(context)
+    } catch (e: Exception) {
+        "[]"
+    }
+
+    @JavascriptInterface
+    fun missedCallDone(at: String): Boolean = try {
+        com.webtoapp.core.notification.AcadMissed.setDone(context, at.toLongOrNull() ?: 0L)
+        true
+    } catch (e: Exception) {
+        false
+    }
+
+    @JavascriptInterface
+    fun clearDoneMissedCalls(): Boolean = try {
+        com.webtoapp.core.notification.AcadMissed.clearDone(context)
+        true
+    } catch (e: Exception) {
+        false
+    }
+
+    /** Opens the phone's dialer with [number] filled in (the user still presses call). */
+    @JavascriptInterface
+    fun dialNumber(number: String): Boolean = try {
+        val clean = number.filter { it.isDigit() || it == '+' }
+        if (clean.isEmpty()) {
+            false
+        } else {
+            val i = Intent(Intent.ACTION_DIAL, Uri.parse("tel:$clean"))
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            context.startActivity(i)
+            true
+        }
+    } catch (e: Exception) {
+        false
+    }
+
+    @JavascriptInterface
+    fun hasOverlayPerm(): Boolean = try {
+        Settings.canDrawOverlays(context)
+    } catch (e: Exception) {
+        false
+    }
+
+    /** Opens the system screen where "display over other apps" is switched on for this app. */
+    @JavascriptInterface
+    fun askOverlayPerm(): Boolean = try {
+        val i = Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + context.packageName))
+        i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        context.startActivity(i)
+        true
+    } catch (e: Exception) {
+        false
+    }
+
+    /** Runtime permissions the caller-ID needs (phone state, call log read+write, contacts, notifications). */
+    @JavascriptInterface
+    fun askCallerIdPerm(): Boolean {
+        val activity = context as? Activity ?: return false
+        scope.launch(Dispatchers.Main) {
+            try {
+                val perms = ArrayList<String>()
+                perms.add(android.Manifest.permission.READ_PHONE_STATE)
+                perms.add(android.Manifest.permission.READ_CALL_LOG)
+                perms.add(android.Manifest.permission.WRITE_CALL_LOG)
+                perms.add(android.Manifest.permission.READ_CONTACTS)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    perms.add(android.Manifest.permission.POST_NOTIFICATIONS)
+                }
+                ActivityCompat.requestPermissions(activity, perms.toTypedArray(), 9004)
+            } catch (e: Exception) {
+                AppLogger.w("NativeBridge", "Caller-ID permission request failed", e)
+            }
+        }
+        return true
+    }
+
+    /** Shows a sample card without a real call. Returns POSTED or NOPERM. */
+    @JavascriptInterface
+    fun showTestCard(): String = try {
+        com.webtoapp.core.notification.AcadCard.test(context)
+    } catch (e: Exception) {
+        "ERROR:" + e.javaClass.simpleName
+    }
+
+    /** Writes names into the phone's Recents now (same routine that runs after every call). */
+    @JavascriptInterface
+    fun fixRecentsNow(): String = try {
+        com.webtoapp.core.notification.AcadFixer.fix(context)
+    } catch (e: Exception) {
+        "ERROR:" + e.javaClass.simpleName
+    }
+
+    /** Caller-ID health (JSON): receiver present in this APK, permissions, student count, last log lines. */
+    @JavascriptInterface
+    fun callerIdStatus(): String = try {
+        com.webtoapp.core.notification.AcadStatus.json(context)
+    } catch (e: Exception) {
+        "{}"
+    }
+
     // ---- App features: launch actions, shortcuts, biometric, backups, file share ---------
 
     /**
