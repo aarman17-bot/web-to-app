@@ -75,7 +75,9 @@ object AcadLog {
 
 object AcadPhone {
 
-    data class Result(val key: String, val kind: String, val notes: String)
+    private val FORWARD = Regex("^(\\d{2})(98)?(9\\d{9})$")
+
+    data class Result(val key: String, val kind: String, val notes: String, val via: String = "")
 
     fun normalize(raw: String): Result {
         // فقط رقم‌ها (ارقام فارسی و عربی هم پشتیبانی می‌شود)
@@ -94,10 +96,14 @@ object AcadPhone {
         }
 
         // الگوی دایورت دفتر: 21 + شماره‌ی موبایل ده‌رقمی
+        // هر دایورت: کد شهر (دو رقم) + اختیاریِ 98 + موبایل ده‌رقمی (مثلاً 21 9038112389 یا 21 98 9038112389)
         var notes = ""
-        if (d.length == 12 && d.startsWith("21") && d[2] == '9') {
+        var via = ""
+        val fw = FORWARD.find(d)
+        if (fw != null) {
             notes = "21"
-            d = d.substring(2)
+            via = fw.groupValues[1] + fw.groupValues[2]
+            d = fw.groupValues[3]
         }
 
         val kind = when {
@@ -105,7 +111,7 @@ object AcadPhone {
             d.length >= 8 -> "OTHER"
             else -> "SHORT"
         }
-        return Result(d, kind, notes)
+        return Result(d, kind, notes, via)
     }
 }
 
@@ -583,11 +589,12 @@ object AcadCard {
         lines: List<Line>,
         stripe: Int,
         openPhone: String?,
-        timeoutMs: Long = 60000L
+        timeoutMs: Long = 60000L,
+        actions: List<Pair<String, String>> = emptyList()
     ): String {
         val app = context.applicationContext
         if (!Settings.canDrawOverlays(app)) return "NOPERM"
-        handler.post { showInternal(app, title, tag, lines, stripe, openPhone, timeoutMs) }
+        handler.post { showInternal(app, title, tag, lines, stripe, openPhone, timeoutMs, actions) }
         return "POSTED"
     }
 
@@ -612,13 +619,14 @@ object AcadCard {
         view = null
     }
 
-    fun openApp(app: Context, phone: String) {
+    fun openApp(app: Context, phone: String, send: String? = null) {
         try {
             val launch = app.packageManager.getLaunchIntentForPackage(app.packageName) ?: return
             launch.addFlags(
                 Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
             )
             launch.putExtra("wta_open_phone", phone)
+            if (!send.isNullOrBlank()) launch.putExtra("wta_send", send)
             app.startActivity(launch)
         } catch (e: Throwable) {
             AcadLog.add(app, "OPEN ERROR " + e.javaClass.simpleName)
@@ -632,7 +640,8 @@ object AcadCard {
         lines: List<Line>,
         stripe: Int,
         openPhone: String?,
-        timeoutMs: Long
+        timeoutMs: Long,
+        actions: List<Pair<String, String>>
     ) {
         try {
             removeNow()
@@ -676,6 +685,34 @@ object AcadCard {
             if (!tag.isNullOrBlank()) body.addView(tv(tag, 13f, 0xFFFFD54F.toInt(), false))
             body.addView(tv(title, 24f, Color.WHITE, true))
             for (l in lines) body.addView(tv(l.text, 14f, l.color, false))
+
+            // دکمه‌های ارسال سریع (لینک پنل / ثبت‌نام اینترنتی / کارت و شبا) -> باز شدن برگهٔ ارسال در اپ
+            if (actions.isNotEmpty() && !openPhone.isNullOrBlank()) {
+                val row = LinearLayout(app)
+                row.orientation = LinearLayout.HORIZONTAL
+                row.layoutDirection = View.LAYOUT_DIRECTION_RTL
+                for ((label, code) in actions) {
+                    val b = TextView(app)
+                    b.text = label
+                    b.textSize = 13f
+                    b.setTextColor(Color.WHITE)
+                    b.gravity = Gravity.CENTER
+                    b.minHeight = dp(40)
+                    b.setPadding(dp(10), dp(7), dp(10), dp(7))
+                    val bb = GradientDrawable()
+                    bb.setColor(0xFF2E3340.toInt())
+                    bb.cornerRadius = dp(14).toFloat()
+                    b.background = bb
+                    b.setOnClickListener {
+                        removeNow()
+                        openApp(app, openPhone, code)
+                    }
+                    val blp = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    blp.setMargins(dp(3), dp(8), dp(3), 0)
+                    row.addView(b, blp)
+                }
+                body.addView(row)
+            }
 
             val close = TextView(app)
             close.text = "✕"
@@ -857,6 +894,127 @@ object AcadNotify {
         } catch (e: Throwable) {
             AcadLog.add(c, "NOTIF ERROR " + e.javaClass.simpleName)
         }
+    }
+}
+
+// All calls that reached this phone through the academy line's call-forwarding.
+// Built from the phone's call log (nothing else is stored except the "handled" marks).
+// A forwarded number looks like <area code>[98]<mobile>, e.g. +9821 9038112389 / +9821 98 9038112389.
+object AcadForwards {
+
+    private fun prefs(c: Context) =
+        c.applicationContext.getSharedPreferences("acad_forwards", Context.MODE_PRIVATE)
+
+    private fun doneMap(c: Context): JSONObject = try {
+        JSONObject(prefs(c).getString("done", "{}"))
+    } catch (e: Throwable) {
+        JSONObject()
+    }
+
+    @Synchronized
+    fun setDone(c: Context, key: String, upTo: Long) {
+        val m = doneMap(c)
+        m.put(key, upTo)
+        prefs(c).edit().putString("done", m.toString()).apply()
+    }
+
+    private class Agg(val key: String) {
+        val via = LinkedHashSet<String>()
+        var count = 0
+        var missed = 0
+        var answered = 0
+        var first = Long.MAX_VALUE
+        var last = 0L
+        var lastDir = ""
+        var lastDur = 0
+    }
+
+    // {"lines":[{"via":"21","n":14}],"items":[{key,dial,name,kind,count,missed,answered,first,last,dir,dur,via,done}]}
+    fun listJson(c: Context, days: Int): String {
+        val app = c.applicationContext
+        val out = JSONObject()
+        val items = JSONArray()
+        val lines = JSONArray()
+        out.put("items", items).put("lines", lines)
+        if (app.checkSelfPermission(Manifest.permission.READ_CALL_LOG) != PackageManager.PERMISSION_GRANTED) {
+            return out.put("error", "NOPERM").toString()
+        }
+        try {
+            val cutoff = System.currentTimeMillis() - days.toLong() * 86400000L
+            val map = LinkedHashMap<String, Agg>()
+            val viaCount = LinkedHashMap<String, Int>()
+            app.contentResolver.query(
+                CallLog.Calls.CONTENT_URI,
+                arrayOf(CallLog.Calls.NUMBER, CallLog.Calls.TYPE, CallLog.Calls.DATE, CallLog.Calls.DURATION),
+                CallLog.Calls.DATE + " > ?", arrayOf(cutoff.toString()), CallLog.Calls.DATE + " DESC"
+            )?.use { cur ->
+                var rows = 0
+                while (cur.moveToNext() && rows < 3000) {
+                    rows++
+                    val raw = cur.getString(0) ?: continue
+                    val n = AcadPhone.normalize(raw)
+                    if (n.notes != "21" || n.kind != "MOBILE") continue
+                    val type = cur.getInt(1)
+                    if (type == CallLog.Calls.OUTGOING_TYPE) continue
+                    val at = cur.getLong(2)
+                    val dur = cur.getInt(3)
+                    val a = map.getOrPut(n.key) { Agg(n.key) }
+                    a.via.add(n.via)
+                    viaCount[n.via] = (viaCount[n.via] ?: 0) + 1
+                    a.count++
+                    if (type == CallLog.Calls.MISSED_TYPE || type == CallLog.Calls.REJECTED_TYPE) a.missed++
+                    else if (type == CallLog.Calls.INCOMING_TYPE) a.answered++
+                    if (at < a.first) a.first = at
+                    if (at > a.last) {
+                        a.last = at
+                        a.lastDir = when (type) {
+                            CallLog.Calls.INCOMING_TYPE -> "in"
+                            CallLog.Calls.MISSED_TYPE, CallLog.Calls.REJECTED_TYPE -> "missed"
+                            else -> "other"
+                        }
+                        a.lastDur = dur
+                    }
+                }
+            }
+            // contact names: one pass over the address book
+            val names = HashMap<String, String>()
+            if (map.isNotEmpty() &&
+                app.checkSelfPermission(Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED
+            ) {
+                app.contentResolver.query(
+                    Phone.CONTENT_URI, arrayOf(Phone.DISPLAY_NAME, Phone.NUMBER), null, null, null
+                )?.use { cur ->
+                    while (cur.moveToNext()) {
+                        val k = AcadPhone.normalize(cur.getString(1) ?: continue).key
+                        if (map.containsKey(k) && !names.containsKey(k)) names[k] = cur.getString(0) ?: ""
+                    }
+                }
+            }
+            val done = doneMap(app)
+            for (a in map.values.sortedByDescending { it.last }) {
+                val st = AcadStudents.find(app, a.key)
+                val name: String
+                val kind: String
+                if (st.isNotEmpty()) {
+                    name = st.joinToString(" / ") { it.name }; kind = "student"
+                } else if (!names[a.key].isNullOrBlank()) {
+                    name = names[a.key]!!; kind = "contact"
+                } else {
+                    name = ""; kind = "new"
+                }
+                items.put(
+                    JSONObject().put("key", a.key).put("dial", "0" + a.key).put("name", name).put("kind", kind)
+                        .put("count", a.count).put("missed", a.missed).put("answered", a.answered)
+                        .put("first", a.first).put("last", a.last).put("dir", a.lastDir).put("dur", a.lastDur)
+                        .put("via", a.via.joinToString(","))
+                        .put("done", done.optLong(a.key, 0L) >= a.last)
+                )
+            }
+            for ((v, n) in viaCount) lines.put(JSONObject().put("via", v).put("n", n))
+        } catch (e: Throwable) {
+            out.put("error", e.javaClass.simpleName)
+        }
+        return out.toString()
     }
 }
 
@@ -1165,9 +1323,19 @@ class AcademyCallReceiver : BroadcastReceiver() {
         tag: String?,
         lines: List<AcadCard.Line>,
         stripe: Int,
-        mobile: String
+        mobile: String,
+        isStudent: Boolean = false
     ): String {
-        val r = AcadCard.show(app, title, tag, lines, stripe, mobile)
+        val acts = if (mobile.startsWith("09")) {
+            if (isStudent) {
+                listOf("🔗 پنل" to "panel", "📝 ثبت‌نام" to "reg", "💳 کارت/شبا" to "acct")
+            } else {
+                listOf("📝 ثبت‌نام" to "reg", "💳 کارت/شبا" to "acct")
+            }
+        } else {
+            emptyList()
+        }
+        val r = AcadCard.show(app, title, tag, lines, stripe, mobile, 60000L, acts)
         if (r == "NOPERM") {
             AcadNotify.incoming(app, title, tag, lines.joinToString("\n") { it.text }, mobile)
             return "NOTIF"
@@ -1208,7 +1376,7 @@ class AcademyCallReceiver : BroadcastReceiver() {
             } else {
                 lines.add(AcadCard.Line("چند هنرجو با این شماره", AcadCard.TEXT))
             }
-            overlay = deliver(app, title, label, lines, stripe, mobile)
+            overlay = deliver(app, title, label, lines, stripe, mobile, true)
             shownName = title
         } else if (m.status == "FOUND" && m.name != null) {
             shownName = m.name
