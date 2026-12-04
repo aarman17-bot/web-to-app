@@ -382,6 +382,12 @@
             </intent-filter>
         </receiver>
 
+        <!-- AcademyNoteReceiver - inline reply from the "call note" notification (internal only). -->
+        <receiver
+            android:name=".core.notification.AcademyNoteReceiver"
+            android:enabled="true"
+            android:exported="false" />
+
         
         <provider
             android:name="androidx.core.content.FileProvider"
