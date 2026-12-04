@@ -795,6 +795,41 @@ object AcadNotify {
         }
     }
 
+    // "Add a note for this call" notification with an inline reply box.
+    fun noteReply(c: Context, o: JSONObject) {
+        try {
+            if (!allowed(c)) return
+            ensure(c)
+            val id = o.optLong("id")
+            val name = o.optString("name")
+            val who = if (name.isNotBlank()) name else o.optString("key")
+            val nid = AcademyNoteReceiver.notifId(id)
+            val ri = androidx.core.app.RemoteInput.Builder(AcademyNoteReceiver.KEY)
+                .setLabel("یادداشت تماس")
+                .build()
+            val i = Intent(c, AcademyNoteReceiver::class.java)
+            i.action = AcademyNoteReceiver.ACTION
+            i.putExtra("id", id)
+            val flags = PendingIntent.FLAG_UPDATE_CURRENT or
+                (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0)
+            val pi = PendingIntent.getBroadcast(c, nid, i, flags)
+            val action = NotificationCompat.Action.Builder(0, "ثبت یادداشت", pi)
+                .addRemoteInput(ri)
+                .build()
+            val b = NotificationCompat.Builder(c, CH)
+                .setSmallIcon(c.applicationInfo.icon)
+                .setContentTitle("یادداشت تماس با $who")
+                .setContentText("برای ثبت یادداشت، دکمه را بزنید")
+                .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+                .setAutoCancel(true)
+                .setTimeoutAfter(1800000L)
+                .addAction(action)
+            NotificationManagerCompat.from(c).notify(nid, b.build())
+        } catch (e: Throwable) {
+            AcadLog.add(c, "NOTE NOTIF ERROR " + e.javaClass.simpleName)
+        }
+    }
+
     fun cancelIncoming(c: Context) {
         try {
             NotificationManagerCompat.from(c).cancel(ID_INCOMING)
@@ -825,14 +860,197 @@ object AcadNotify {
     }
 }
 
+// Call history of students, read from the phone's call log, plus one note per call.
+// Only calls of students (or the office-forwarded number) are stored; other calls are ignored.
+object AcadHistory {
+    private const val MAX = 600
+
+    private fun prefs(c: Context) =
+        c.applicationContext.getSharedPreferences("acad_history", Context.MODE_PRIVATE)
+
+    private fun load(c: Context): JSONArray = try {
+        JSONArray(prefs(c).getString("list", "[]"))
+    } catch (e: Throwable) {
+        JSONArray()
+    }
+
+    private fun dirOf(type: Int): String = when (type) {
+        CallLog.Calls.INCOMING_TYPE -> "in"
+        CallLog.Calls.OUTGOING_TYPE -> "out"
+        CallLog.Calls.MISSED_TYPE -> "missed"
+        CallLog.Calls.REJECTED_TYPE -> "rejected"
+        else -> "other"
+    }
+
+    private fun hasPerm(c: Context): Boolean =
+        c.checkSelfPermission(Manifest.permission.READ_CALL_LOG) == PackageManager.PERMISSION_GRANTED
+
+    fun promptOn(c: Context): Boolean = prefs(c).getBoolean("prompt", true)
+
+    fun setPrompt(c: Context, on: Boolean) {
+        prefs(c).edit().putBoolean("prompt", on).apply()
+    }
+
+    @Synchronized
+    fun count(c: Context): Int = load(c).length()
+
+    // Reads call-log rows matching [selection], stores the ones that belong to students / the office number.
+    private fun ingest(app: Context, selection: String?, args: Array<String>?): List<JSONObject> {
+        val fresh = ArrayList<JSONObject>()
+        val existing = load(app)
+        val seen = HashSet<Long>()
+        for (i in 0 until existing.length()) seen.add(existing.getJSONObject(i).optLong("id"))
+        var maxId = prefs(app).getLong("lastId", 0L)
+        val projection = arrayOf(
+            CallLog.Calls._ID, CallLog.Calls.NUMBER, CallLog.Calls.TYPE, CallLog.Calls.DATE, CallLog.Calls.DURATION
+        )
+        app.contentResolver.query(
+            CallLog.Calls.CONTENT_URI, projection, selection, args, CallLog.Calls._ID + " ASC"
+        )?.use { cur ->
+            val iId = cur.getColumnIndexOrThrow(CallLog.Calls._ID)
+            val iNum = cur.getColumnIndexOrThrow(CallLog.Calls.NUMBER)
+            val iType = cur.getColumnIndexOrThrow(CallLog.Calls.TYPE)
+            val iDate = cur.getColumnIndexOrThrow(CallLog.Calls.DATE)
+            val iDur = cur.getColumnIndexOrThrow(CallLog.Calls.DURATION)
+            while (cur.moveToNext()) {
+                val id = cur.getLong(iId)
+                if (id > maxId) maxId = id
+                if (seen.contains(id)) continue
+                val raw = cur.getString(iNum) ?: ""
+                if (raw.isBlank()) continue
+                val n = AcadPhone.normalize(raw)
+                val students = AcadStudents.find(app, n.key)
+                if (students.isEmpty() && n.notes != "21") continue
+                val o = JSONObject()
+                o.put("id", id)
+                o.put("at", cur.getLong(iDate))
+                o.put("key", n.key)
+                o.put("name", students.joinToString(" / ") { it.name })
+                o.put("dir", dirOf(cur.getInt(iType)))
+                o.put("dur", cur.getInt(iDur))
+                o.put("note", "")
+                fresh.add(o)
+            }
+        }
+        prefs(app).edit().putLong("lastId", maxId).apply()
+        if (fresh.isNotEmpty()) {
+            val all = ArrayList<JSONObject>(fresh)
+            for (i in 0 until existing.length()) all.add(existing.getJSONObject(i))
+            all.sortByDescending { it.optLong("at") }
+            val out = JSONArray()
+            for (o in all) {
+                if (out.length() >= MAX) break
+                out.put(o)
+            }
+            prefs(app).edit().putString("list", out.toString()).apply()
+        }
+        return fresh
+    }
+
+    // New call-log rows since the last sync. The very first run only sets the starting point.
+    @Synchronized
+    fun sync(c: Context): List<JSONObject> {
+        val app = c.applicationContext
+        if (!hasPerm(app)) return emptyList()
+        return try {
+            val p = prefs(app)
+            if (!p.contains("lastId")) {
+                var top = 0L
+                app.contentResolver.query(
+                    CallLog.Calls.CONTENT_URI, arrayOf(CallLog.Calls._ID), null, null, CallLog.Calls._ID + " DESC"
+                )?.use { cur ->
+                    if (cur.moveToFirst()) top = cur.getLong(0)
+                }
+                p.edit().putLong("lastId", top).apply()
+                emptyList()
+            } else {
+                ingest(app, CallLog.Calls._ID + " > ?", arrayOf(p.getLong("lastId", 0L).toString()))
+            }
+        } catch (e: Throwable) {
+            AcadLog.add(app, "HISTORY ERROR " + e.javaClass.simpleName)
+            emptyList()
+        }
+    }
+
+    // Imports older calls (last [days] days) once, e.g. when the feature is first switched on.
+    @Synchronized
+    fun backfill(c: Context, days: Int): List<JSONObject> {
+        val app = c.applicationContext
+        if (!hasPerm(app)) return emptyList()
+        return try {
+            val cutoff = System.currentTimeMillis() - days.toLong() * 86400000L
+            ingest(app, CallLog.Calls.DATE + " > ?", arrayOf(cutoff.toString()))
+        } catch (e: Throwable) {
+            AcadLog.add(app, "HISTORY ERROR " + e.javaClass.simpleName)
+            emptyList()
+        }
+    }
+
+    // JSON array, newest first. [phone] empty = all calls.
+    @Synchronized
+    fun listJson(c: Context, phone: String, limit: Int): String {
+        val key = if (phone.isBlank()) "" else AcadPhone.normalize(phone).key
+        val arr = load(c)
+        val out = JSONArray()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            if (key.isNotEmpty() && o.optString("key") != key) continue
+            out.put(o)
+            if (out.length() >= limit) break
+        }
+        return out.toString()
+    }
+
+    @Synchronized
+    fun setNote(c: Context, id: Long, note: String): Boolean {
+        val arr = load(c)
+        var ok = false
+        for (i in 0 until arr.length()) {
+            val o = arr.getJSONObject(i)
+            if (o.optLong("id") == id) {
+                o.put("note", note.trim())
+                o.put("noteAt", System.currentTimeMillis())
+                ok = true
+                break
+            }
+        }
+        if (ok) prefs(c).edit().putString("list", arr.toString()).apply()
+        return ok
+    }
+}
+
+// Receives the text typed into the "call note" notification (inline reply) and stores it.
+class AcademyNoteReceiver : BroadcastReceiver() {
+
+    companion object {
+        const val ACTION = "com.webtoapp.ACAD_CALL_NOTE"
+        const val KEY = "acad_note_text"
+
+        fun notifId(callId: Long): Int = 20000 + (callId % 10000L).toInt()
+    }
+
+    override fun onReceive(context: Context, intent: Intent) {
+        try {
+            if (intent.action != ACTION) return
+            val app = context.applicationContext
+            val id = intent.getLongExtra("id", 0L)
+            val text = androidx.core.app.RemoteInput.getResultsFromIntent(intent)
+                ?.getCharSequence(KEY)?.toString() ?: ""
+            if (id != 0L && text.isNotBlank()) AcadHistory.setNote(app, id, text)
+            NotificationManagerCompat.from(app).cancel(notifId(id))
+        } catch (e: Throwable) {
+        }
+    }
+}
+
 // Diagnostics for the page (NativeBridge.callerIdStatus).
 object AcadStatus {
-    const val BUILD = "acad-2026-12-04.1"
+    const val BUILD = "acad-2026-12-04.2"
 
     @Suppress("DEPRECATION")
-    private fun receiverDeclared(app: Context): Boolean = try {
+    private fun receiverDeclared(app: Context, simpleName: String): Boolean = try {
         val pi = app.packageManager.getPackageInfo(app.packageName, PackageManager.GET_RECEIVERS)
-        pi.receivers?.any { it.name.endsWith("AcademyCallReceiver") } == true
+        pi.receivers?.any { it.name.endsWith(simpleName) } == true
     } catch (e: Throwable) {
         false
     }
@@ -849,7 +1067,8 @@ object AcadStatus {
         fun has(p: String) = app.checkSelfPermission(p) == PackageManager.PERMISSION_GRANTED
         val o = JSONObject()
         o.put("build", BUILD)
-        o.put("receiver", receiverDeclared(app))
+        o.put("receiver", receiverDeclared(app, "AcademyCallReceiver"))
+        o.put("noteReceiver", receiverDeclared(app, "AcademyNoteReceiver"))
         o.put("overlay", Settings.canDrawOverlays(app))
         o.put("phoneState", has(Manifest.permission.READ_PHONE_STATE))
         o.put("callLogRead", has(Manifest.permission.READ_CALL_LOG))
@@ -859,6 +1078,8 @@ object AcadStatus {
         o.put("battery", batteryOk(app))
         o.put("students", AcadStudents.count(app))
         o.put("missed", AcadMissed.openCount(app))
+        o.put("history", AcadHistory.count(app))
+        o.put("notePrompt", AcadHistory.promptOn(app))
         o.put("log", AcadLog.tail(app, 10))
         return o.toString()
     }
@@ -916,6 +1137,16 @@ class AcademyCallReceiver : BroadcastReceiver() {
                             Thread.sleep(w)
                             val r = AcadFixer.fix(app)
                             AcadLog.add(app, "IDLE fix: $r")
+                            val fresh = AcadHistory.sync(app)
+                            for (o in fresh) {
+                                val endAt = o.optLong("at") + o.optInt("dur") * 1000L
+                                val recent = System.currentTimeMillis() - endAt < 300000L
+                                if (AcadHistory.promptOn(app) && recent && o.optInt("dur") > 0 &&
+                                    o.optString("name").isNotBlank()
+                                ) {
+                                    AcadNotify.noteReply(app, o)
+                                }
+                            }
                         }
                     } catch (e: Throwable) {
                     } finally {
