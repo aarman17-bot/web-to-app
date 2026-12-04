@@ -1195,6 +1195,48 @@ await WtaDirectory.write('exports/image.png', pngBytes);
         "{}"
     }
 
+    // ---- Academy caller-ID: call history + notes ------------------------------------------
+
+    /** Reads new call-log rows into the call history. Returns how many calls were added. */
+    @JavascriptInterface
+    fun syncCalls(): Int = try {
+        com.webtoapp.core.notification.AcadHistory.sync(context).size
+    } catch (e: Exception) {
+        0
+    }
+
+    /** One-time import of older calls (last [days] days). Returns how many calls were added. */
+    @JavascriptInterface
+    fun importCallHistory(days: Int): Int = try {
+        com.webtoapp.core.notification.AcadHistory.backfill(context, days).size
+    } catch (e: Exception) {
+        0
+    }
+
+    /** Call history as a JSON array, newest first. [phone] empty = every call. */
+    @JavascriptInterface
+    fun getCallHistory(phone: String, limit: Int): String = try {
+        com.webtoapp.core.notification.AcadHistory.listJson(context, phone, if (limit > 0) limit else 50)
+    } catch (e: Exception) {
+        "[]"
+    }
+
+    @JavascriptInterface
+    fun setCallNote(id: String, note: String): Boolean = try {
+        com.webtoapp.core.notification.AcadHistory.setNote(context, id.toLongOrNull() ?: 0L, note)
+    } catch (e: Exception) {
+        false
+    }
+
+    /** Switches the "add a note" notification after each student call on or off. */
+    @JavascriptInterface
+    fun setNotePrompt(on: Boolean): Boolean = try {
+        com.webtoapp.core.notification.AcadHistory.setPrompt(context, on)
+        true
+    } catch (e: Exception) {
+        false
+    }
+
     // ---- App features: launch actions, shortcuts, biometric, backups, file share ---------
 
     /**
