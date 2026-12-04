@@ -1228,6 +1228,23 @@ await WtaDirectory.write('exports/image.png', pngBytes);
         false
     }
 
+    /** Every call that came through the academy line's forwarding (last [days] days), grouped by caller: JSON {lines,items}. */
+    @JavascriptInterface
+    fun getForwardedCalls(days: Int): String = try {
+        com.webtoapp.core.notification.AcadForwards.listJson(context, if (days > 0) days else 30)
+    } catch (e: Exception) {
+        "{}"
+    }
+
+    /** Marks the forwarded caller [key] as handled up to the call time [upTo] (ms). */
+    @JavascriptInterface
+    fun forwardedDone(key: String, upTo: String): Boolean = try {
+        com.webtoapp.core.notification.AcadForwards.setDone(context, key, upTo.toLongOrNull() ?: System.currentTimeMillis())
+        true
+    } catch (e: Exception) {
+        false
+    }
+
     /** Switches the "add a note" notification after each student call on or off. */
     @JavascriptInterface
     fun setNotePrompt(on: Boolean): Boolean = try {
@@ -1254,10 +1271,13 @@ await WtaDirectory.write('exports/image.png', pngBytes);
         } else {
             intent.removeExtra("wta_open_phone")
             intent.removeExtra("wta_action")
+            val send = intent.getStringExtra("wta_send")
+            intent.removeExtra("wta_send")
             org.json.JSONObject()
                 .put("action", if (!phone.isNullOrBlank()) "openStudent" else "shortcut")
                 .put("phone", phone ?: "")
                 .put("name", action ?: "")
+                .put("send", send ?: "")
                 .put("ts", System.currentTimeMillis())
                 .toString()
         }
