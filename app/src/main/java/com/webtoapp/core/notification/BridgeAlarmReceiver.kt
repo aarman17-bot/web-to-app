@@ -22,6 +22,8 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import com.webtoapp.core.logging.AppLogger
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 
 class BridgeAlarmReceiver : BroadcastReceiver() {
@@ -94,6 +96,16 @@ class BridgeAlarmReceiver : BroadcastReceiver() {
         private const val SMS_KEY_AUTO = "auto_enabled"
         private const val SMS_KEY_SENT = "sent_tags"
 
+        // ---- One summary notification for all automatic SMS --------------------
+        // Instead of one notification per sent SMS, a single quiet notification is
+        // updated in place: "N SMS sent today" plus the latest lines.
+        private const val SUM_CHANNEL_ID = "auto_sms_summary"
+        private const val SUM_NOTIF_ID = 910001
+        private const val SUM_KEY_DAY = "sum_day"
+        private const val SUM_KEY_COUNT = "sum_count"
+        private const val SUM_KEY_LINES = "sum_lines"
+        private const val SUM_MAX_LINES = 8
+
         private fun smsPrefs(context: Context) =
             context.applicationContext.getSharedPreferences(SMS_PREFS, Context.MODE_PRIVATE)
 
@@ -123,6 +135,77 @@ class BridgeAlarmReceiver : BroadcastReceiver() {
             prefs.edit().putStringSet(SMS_KEY_SENT, set).apply()
         }
 
+        /**
+         * Adds one line to today's automatic-SMS summary and (re)posts the single
+         * quiet summary notification. The counter restarts every day.
+         */
+        @Synchronized
+        fun postSmsSummary(context: Context, line: String) {
+            try {
+                val p = smsPrefs(context)
+                val day = SimpleDateFormat("yyyyMMdd", Locale.US).format(Date())
+                var count = p.getInt(SUM_KEY_COUNT, 0)
+                var lines: List<String> = (p.getString(SUM_KEY_LINES, "") ?: "")
+                    .split('\n').filter { it.isNotBlank() }
+                if (p.getString(SUM_KEY_DAY, "") != day) {
+                    count = 0
+                    lines = emptyList()
+                }
+                count += 1
+                lines = (listOf(line.replace('\n', ' ')) + lines).take(SUM_MAX_LINES)
+                p.edit()
+                    .putString(SUM_KEY_DAY, day)
+                    .putInt(SUM_KEY_COUNT, count)
+                    .putString(SUM_KEY_LINES, lines.joinToString("\n"))
+                    .apply()
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                    ContextCompat.checkSelfPermission(
+                        context, android.Manifest.permission.POST_NOTIFICATIONS
+                    ) != android.content.pm.PackageManager.PERMISSION_GRANTED
+                ) return
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                    if (manager != null && manager.getNotificationChannel(SUM_CHANNEL_ID) == null) {
+                        val ch = NotificationChannel(
+                            SUM_CHANNEL_ID, "خلاصه‌ی پیامک‌های خودکار", NotificationManager.IMPORTANCE_LOW
+                        ).apply {
+                            description = "یک اعلان بی‌صدا که تعداد پیامک‌های خودکارِ امروز را نشان می‌دهد."
+                            setSound(null, null)
+                            enableVibration(false)
+                            setShowBadge(false)
+                        }
+                        manager.createNotificationChannel(ch)
+                    }
+                }
+
+                val launch = context.packageManager
+                    .getLaunchIntentForPackage(context.packageName)
+                    ?.apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP) }
+                val pi = if (launch != null) PendingIntent.getActivity(
+                    context, SUM_NOTIF_ID, launch,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                ) else null
+
+                val style = NotificationCompat.InboxStyle()
+                lines.forEach { style.addLine(it) }
+                val n = NotificationCompat.Builder(context, SUM_CHANNEL_ID)
+                    .setSmallIcon(context.applicationInfo.icon)
+                    .setContentTitle("✉️ $count پیامک خودکار ارسال شد (امروز)")
+                    .setContentText(lines.first())
+                    .setStyle(style)
+                    .setAutoCancel(true)
+                    .setOnlyAlertOnce(true)
+                    .setPriority(NotificationCompat.PRIORITY_LOW)
+                    .apply { if (pi != null) setContentIntent(pi) }
+                    .build()
+                NotificationManagerCompat.from(context).notify(SUM_NOTIF_ID, n)
+            } catch (e: Exception) {
+                AppLogger.e(TAG, "Failed to post SMS summary", e)
+            }
+        }
+
         @Suppress("DEPRECATION")
         private fun smsManager(context: Context): android.telephony.SmsManager? = try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -134,7 +217,56 @@ class BridgeAlarmReceiver : BroadcastReceiver() {
             null
         }
 
-        /** Returns "sent", "no_permission", "invalid" or "error". */
+        // ---- Automatic SMS limits ---------------------------------------------
+        // Protects against loops/bugs: per-number daily cap, minimum gap between two
+        // SMS to the same number, and a total daily cap. Defaults match the web page
+        // (SmsGuard); the page can change them through setSmsLimits().
+        private const val LIM_PER_PHONE = "lim_per_phone"
+        private const val LIM_GAP_SEC = "lim_gap_sec"
+        private const val LIM_TOTAL = "lim_total"
+        private const val SMS_LOG_PREFIX = "sent_at_"   // + last 10 digits, value = "t1,t2,..."
+        private const val SMS_LOG_ALL = "sent_at_all"
+        private const val DAY_MS = 24L * 3600L * 1000L
+
+        fun setSmsLimits(context: Context, perPhone: Int, gapSec: Int, total: Int) {
+            smsPrefs(context).edit()
+                .putInt(LIM_PER_PHONE, perPhone.coerceAtLeast(0))
+                .putInt(LIM_GAP_SEC, gapSec.coerceAtLeast(0))
+                .putInt(LIM_TOTAL, total.coerceAtLeast(0))
+                .apply()
+        }
+
+        private fun smsKey(number: String): String = number.filter { it.isDigit() }.takeLast(10)
+
+        private fun recentTimes(raw: String?, now: Long): List<Long> =
+            (raw ?: "").split(',').mapNotNull { it.toLongOrNull() }.filter { now - it < DAY_MS }
+
+        /** Returns null when sending is allowed, otherwise "rate_limited". */
+        @Synchronized
+        private fun smsLimitReason(context: Context, number: String): String? {
+            val p = smsPrefs(context)
+            val perPhone = p.getInt(LIM_PER_PHONE, 3)
+            val gapMs = p.getInt(LIM_GAP_SEC, 60) * 1000L
+            val total = p.getInt(LIM_TOTAL, 300)
+            val now = System.currentTimeMillis()
+            if (total > 0 && recentTimes(p.getString(SMS_LOG_ALL, null), now).size >= total) return "rate_limited"
+            val mine = recentTimes(p.getString(SMS_LOG_PREFIX + smsKey(number), null), now)
+            if (perPhone > 0 && mine.size >= perPhone) return "rate_limited"
+            if (gapMs > 0 && mine.isNotEmpty() && now - mine.max() < gapMs) return "rate_limited"
+            return null
+        }
+
+        @Synchronized
+        private fun recordSmsSent(context: Context, number: String) {
+            val p = smsPrefs(context)
+            val now = System.currentTimeMillis()
+            val key = SMS_LOG_PREFIX + smsKey(number)
+            val mine = (recentTimes(p.getString(key, null), now) + now).takeLast(50)
+            val all = (recentTimes(p.getString(SMS_LOG_ALL, null), now) + now).takeLast(1500)
+            p.edit().putString(key, mine.joinToString(",")).putString(SMS_LOG_ALL, all.joinToString(",")).apply()
+        }
+
+        /** Returns "sent", "no_permission", "invalid", "rate_limited" or "error". */
         fun sendSmsNow(context: Context, phone: String, body: String): String {
             if (ContextCompat.checkSelfPermission(
                     context, android.Manifest.permission.SEND_SMS
@@ -143,6 +275,10 @@ class BridgeAlarmReceiver : BroadcastReceiver() {
             val number = phone.filter { it.isDigit() || it == '+' }
             if (number.length < 5 || number.length > 20) return "invalid"
             if (body.isBlank() || body.length > 1500) return "invalid"
+            if (smsLimitReason(context, number) != null) {
+                AppLogger.w(TAG, "SMS blocked by limit")
+                return "rate_limited"
+            }
             return try {
                 val manager = smsManager(context) ?: return "error"
                 val parts = manager.divideMessage(body)
@@ -151,6 +287,7 @@ class BridgeAlarmReceiver : BroadcastReceiver() {
                 } else {
                     manager.sendTextMessage(number, null, body, null, null)
                 }
+                recordSmsSent(context, number)
                 "sent"
             } catch (e: Exception) {
                 AppLogger.e(TAG, "Failed to send SMS", e)
@@ -541,10 +678,8 @@ class BridgeAlarmReceiver : BroadcastReceiver() {
                 val result = sendSmsNow(context, smsPhone, smsBody)
                 if (result == "sent") {
                     if (tag.isNotBlank()) markSmsSent(context, tag)
-                    postNotification(
-                        context, "✉️ پیامک خودکار ارسال شد", title, "sms_done_$tag",
-                        DEFAULT_CHANNEL_ID, "", true, 0L
-                    )
+                    // One quiet summary notification instead of one per SMS.
+                    postSmsSummary(context, title)
                     AppLogger.d(TAG, "Auto SMS sent: tag=$tag")
                     return
                 }

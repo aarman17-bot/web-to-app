@@ -778,15 +778,26 @@ object AcadCard {
 object AcadNotify {
     private const val CH = "acad_caller"
     private const val ID_INCOMING = 7790
+    private const val ID_MISSED = 7799
+    // Quiet channel (no pop-up, no sound) for the "add a note for this call" prompts.
+    private const val CH_NOTE = "acad_call_notes"
 
     private fun ensure(c: Context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         val nm = c.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
-        if (nm.getNotificationChannel(CH) != null) return
-        val ch = NotificationChannel(CH, "تماس‌های ورودی و بی‌پاسخ", NotificationManager.IMPORTANCE_HIGH)
-        ch.setSound(null, null)
-        ch.enableVibration(false)
-        nm.createNotificationChannel(ch)
+        if (nm.getNotificationChannel(CH) == null) {
+            val ch = NotificationChannel(CH, "تماس‌های ورودی و بی‌پاسخ", NotificationManager.IMPORTANCE_HIGH)
+            ch.setSound(null, null)
+            ch.enableVibration(false)
+            nm.createNotificationChannel(ch)
+        }
+        if (nm.getNotificationChannel(CH_NOTE) == null) {
+            val ch2 = NotificationChannel(CH_NOTE, "یادداشت تماس", NotificationManager.IMPORTANCE_LOW)
+            ch2.setSound(null, null)
+            ch2.enableVibration(false)
+            ch2.setShowBadge(false)
+            nm.createNotificationChannel(ch2)
+        }
     }
 
     fun allowed(c: Context): Boolean =
@@ -853,11 +864,12 @@ object AcadNotify {
             val action = NotificationCompat.Action.Builder(0, "ثبت یادداشت", pi)
                 .addRemoteInput(ri)
                 .build()
-            val b = NotificationCompat.Builder(c, CH)
+            val b = NotificationCompat.Builder(c, CH_NOTE)
                 .setSmallIcon(c.applicationInfo.icon)
                 .setContentTitle("یادداشت تماس با $who")
                 .setContentText("برای ثبت یادداشت، دکمه را بزنید")
-                .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+                .setPriority(NotificationCompat.PRIORITY_LOW)
+                .setOnlyAlertOnce(true)
                 .setAutoCancel(true)
                 .setTimeoutAfter(1800000L)
                 .addAction(action)
@@ -874,23 +886,40 @@ object AcadNotify {
         }
     }
 
+    // One summary notification for all unhandled missed calls (updated in place).
     fun missed(c: Context, p: AcadMissed.Pending) {
         try {
             if (!allowed(c)) return
             ensure(c)
             val dial = AcadMissed.dialNumber(p.key, p.raw)
-            val who = if (p.name.isNotBlank()) p.name else dial
-            val id = 7800 + (p.key.hashCode() and 0xFFF)
+            val arr = JSONArray(AcadMissed.listJson(c))
+            val open = ArrayList<JSONObject>()
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                if (!o.optBoolean("done")) open.add(o)
+            }
+            val n = if (open.isEmpty()) 1 else open.size
+            val style = NotificationCompat.InboxStyle()
+            for (o in open.take(6)) {
+                val nm = o.optString("name")
+                val who = if (nm.isNotBlank()) nm else o.optString("dial")
+                val cnt = o.optInt("count", 1)
+                style.addLine(if (cnt > 1) who + " ×" + cnt else who)
+            }
+            if (open.size > 6) style.setSummaryText("و " + (open.size - 6) + " مورد دیگر")
+            val last = if (p.name.isNotBlank()) p.name else dial
             val b = NotificationCompat.Builder(c, CH)
                 .setSmallIcon(c.applicationInfo.icon)
-                .setContentTitle("تماس بی‌پاسخ")
-                .setContentText(who)
+                .setContentTitle("📞 " + n + " تماس بی‌پاسخ")
+                .setContentText(last)
+                .setStyle(style)
                 .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+                .setOnlyAlertOnce(true)
                 .setAutoCancel(true)
-                .addAction(0, "تماس مجدد", dialIntent(c, dial, id))
-            val pi = openIntent(c, if (p.name.isNotBlank()) dial else null, id)
+                .addAction(0, "تماس مجدد", dialIntent(c, dial, ID_MISSED))
+            val pi = openIntent(c, null, ID_MISSED)
             if (pi != null) b.setContentIntent(pi)
-            NotificationManagerCompat.from(c).notify(id, b.build())
+            NotificationManagerCompat.from(c).notify(ID_MISSED, b.build())
         } catch (e: Throwable) {
             AcadLog.add(c, "NOTIF ERROR " + e.javaClass.simpleName)
         }
@@ -1280,7 +1309,8 @@ class AcademyCallReceiver : BroadcastReceiver() {
                 lastNumber = null
                 AcadMissed.answered(app)
                 AcadNotify.cancelIncoming(app)
-                AcadCard.hideIn(8000L)
+                // The card stays until the call ends (IDLE hides it); 1 hour is only a safety net.
+                AcadCard.hideIn(3_600_000L)
             } else if (state == TelephonyManager.EXTRA_STATE_IDLE) {
                 lastNumber = null
                 AcadCard.hide()
@@ -1335,7 +1365,7 @@ class AcademyCallReceiver : BroadcastReceiver() {
         } else {
             emptyList()
         }
-        val r = AcadCard.show(app, title, tag, lines, stripe, mobile, 60000L, acts)
+        val r = AcadCard.show(app, title, tag, lines, stripe, mobile, 3_600_000L, acts)
         if (r == "NOPERM") {
             AcadNotify.incoming(app, title, tag, lines.joinToString("\n") { it.text }, mobile)
             return "NOTIF"
