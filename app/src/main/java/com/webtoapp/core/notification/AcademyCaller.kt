@@ -579,7 +579,41 @@ object AcadCard {
     private val handler = Handler(Looper.getMainLooper())
     private var view: View? = null
     private var wm: WindowManager? = null
-    private val hideRunnable = Runnable { removeNow() }
+    private val hideRunnable = Runnable { dismiss() }
+
+    // Watchdog: while a call is in progress the card must stay. If the system (or anything else)
+    // takes the window away, it is put back every 2 seconds until the call ends or the user closes it.
+    private class Args(
+        val app: Context,
+        val title: String,
+        val tag: String?,
+        val lines: List<Line>,
+        val stripe: Int,
+        val openPhone: String?,
+        val timeoutMs: Long,
+        val actions: List<Pair<String, String>>
+    )
+
+    private var last: Args? = null
+    private var wanted = false
+    private val watchdog = object : Runnable {
+        override fun run() {
+            val a = last
+            if (!wanted || a == null) return
+            val v = view
+            if (v == null || !v.isAttachedToWindow) {
+                showInternal(a.app, a.title, a.tag, a.lines, a.stripe, a.openPhone, a.timeoutMs, a.actions)
+            }
+            handler.postDelayed(this, 2000L)
+        }
+    }
+
+    // Closes the card for good (user tapped it, call ended, or the safety timeout passed).
+    private fun dismiss() {
+        wanted = false
+        handler.removeCallbacks(watchdog)
+        removeNow()
+    }
 
     // Result: POSTED or NOPERM
     fun show(
@@ -594,12 +628,18 @@ object AcadCard {
     ): String {
         val app = context.applicationContext
         if (!Settings.canDrawOverlays(app)) return "NOPERM"
-        handler.post { showInternal(app, title, tag, lines, stripe, openPhone, timeoutMs, actions) }
+        handler.post {
+            last = Args(app, title, tag, lines, stripe, openPhone, timeoutMs, actions)
+            wanted = true
+            showInternal(app, title, tag, lines, stripe, openPhone, timeoutMs, actions)
+            handler.removeCallbacks(watchdog)
+            handler.postDelayed(watchdog, 2000L)
+        }
         return "POSTED"
     }
 
     fun hide() {
-        handler.post { removeNow() }
+        handler.post { dismiss() }
     }
 
     fun hideIn(ms: Long) {
@@ -682,7 +722,21 @@ object AcadCard {
                 return t
             }
 
-            if (!tag.isNullOrBlank()) body.addView(tv(tag, 13f, 0xFFFFD54F.toInt(), false))
+            if (!tag.isNullOrBlank()) {
+                // A clear coloured badge: amber for the academy line, grey for personal calls.
+                val academy = tag.startsWith("🏫")
+                val badge = tv(tag, 14f, if (academy) 0xFFFFD54F.toInt() else 0xFFB0B8C6.toInt(), true)
+                val badgeBg = GradientDrawable()
+                badgeBg.setColor(if (academy) 0x33FFD54F else 0x33B0B8C6)
+                badgeBg.cornerRadius = dp(10).toFloat()
+                badge.background = badgeBg
+                badge.setPadding(dp(10), dp(3), dp(10), dp(3))
+                val badgeLp = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+                badgeLp.bottomMargin = dp(4)
+                body.addView(badge, badgeLp)
+            }
             body.addView(tv(title, 24f, Color.WHITE, true))
             for (l in lines) body.addView(tv(l.text, 14f, l.color, false))
 
@@ -704,7 +758,7 @@ object AcadCard {
                     bb.cornerRadius = dp(14).toFloat()
                     b.background = bb
                     b.setOnClickListener {
-                        removeNow()
+                        dismiss()
                         openApp(app, openPhone, code)
                     }
                     val blp = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
@@ -719,14 +773,14 @@ object AcadCard {
             close.textSize = 20f
             close.setTextColor(MUTED)
             close.setPadding(dp(14), dp(8), dp(14), dp(8))
-            close.setOnClickListener { removeNow() }
+            close.setOnClickListener { dismiss() }
             root.addView(
                 close,
                 LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
             )
 
             root.setOnClickListener {
-                removeNow()
+                dismiss()
                 if (!openPhone.isNullOrBlank()) openApp(app, openPhone)
             }
 
@@ -1378,7 +1432,8 @@ class AcademyCallReceiver : BroadcastReceiver() {
         val m = AcadContacts.match(app, n)
 
         val has21 = n.notes == "21"
-        val label = if (has21) "تماس دفتر آموزشگاه" else null
+        // Make it obvious at the moment of the call: forwarded academy line vs. the personal number.
+        val label = if (has21) "🏫 تماس از طرف آموزشگاه · کاری" else "👤 تماس شخصی"
         val mobile = if (n.kind == "MOBILE") "0" + n.key else raw
 
         var overlay = "-"
@@ -1420,6 +1475,13 @@ class AcademyCallReceiver : BroadcastReceiver() {
             overlay = deliver(
                 app, "شماره‌ی جدید؟", label,
                 listOf(AcadCard.Line("0" + n.key, AcadCard.TEXT)), AcadCard.BLUE, mobile
+            )
+        } else if (m.status == "NONE" && n.kind == "MOBILE") {
+            // Unknown number calling the personal line directly: show the card too, so the
+            // "personal" badge and the quick-send buttons are available during this call.
+            overlay = deliver(
+                app, "شماره‌ی ناشناس", label,
+                listOf(AcadCard.Line("0" + n.key, AcadCard.TEXT)), AcadCard.GRAY, mobile
             )
         }
 
