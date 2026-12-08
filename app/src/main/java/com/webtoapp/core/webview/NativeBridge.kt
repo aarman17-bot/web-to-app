@@ -1254,6 +1254,35 @@ await WtaDirectory.write('exports/image.png', pngBytes);
         false
     }
 
+    // ---- Academy caller-ID: numbers of the office itself (no card / no missed-call alert) --------
+
+    /** One number per line, in a readable form. */
+    @JavascriptInterface
+    fun getIgnoredNumbers(): String = try {
+        com.webtoapp.core.notification.AcadSettings.displayText(context)
+    } catch (e: Exception) {
+        ""
+    }
+
+    /**
+     * In-app test: runs the same code path as a real incoming call from [number]
+     * (card or notification + a log line). Returns POSTED, NOTIF, NOPERM, IGNORED or "-".
+     */
+    @JavascriptInterface
+    fun simulateCall(number: String): String = try {
+        com.webtoapp.core.notification.AcademyCallReceiver().simulate(context, number)
+    } catch (e: Exception) {
+        "ERROR:" + e.javaClass.simpleName
+    }
+
+    /** [text]: one number per line. Returns how many numbers were saved. */
+    @JavascriptInterface
+    fun setIgnoredNumbers(text: String): Int = try {
+        com.webtoapp.core.notification.AcadSettings.setFromText(context, text)
+    } catch (e: Exception) {
+        0
+    }
+
     // ---- App features: launch actions, shortcuts, biometric, backups, file share ---------
 
     /**
