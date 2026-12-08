@@ -374,7 +374,8 @@ object AcadStudents {
         val status: String,
         val left: Int,
         val end: String,
-        val owed: Long
+        val owed: Long,
+        val hist: String = ""
     )
 
     @Volatile private var cache: Map<String, List<Student>>? = null
@@ -391,7 +392,7 @@ object AcadStudents {
             val left = if (o.isNull("left")) -1 else o.optInt("left", -1)
             val s = Student(
                 key, o.optString("n"), o.optString("ins"), o.optString("st"),
-                left, o.optString("end"), o.optLong("owed", 0L)
+                left, o.optString("end"), o.optLong("owed", 0L), o.optString("h")
             )
             map.getOrPut(key) { ArrayList() }.add(s)
         }
@@ -1457,6 +1458,7 @@ class AcademyCallReceiver : BroadcastReceiver() {
                     lines.add(AcadCard.Line("بدهی " + String.format(Locale.US, "%,d", s.owed), AcadCard.RED))
                 }
                 if (s.end.isNotBlank()) lines.add(AcadCard.Line("پایان ترم: " + s.end, AcadCard.MUTED))
+                if (s.hist.isNotBlank()) lines.add(AcadCard.Line("سوابق: " + s.hist, AcadCard.MUTED))
                 stripe = if (s.owed > 0) AcadCard.RED else if (s.left in 0..2) AcadCard.AMBER else AcadCard.GREEN
             } else {
                 lines.add(AcadCard.Line("چند هنرجو با این شماره", AcadCard.TEXT))
