@@ -58,7 +58,7 @@ object AcadLog {
             val time = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
             val prefs = context.applicationContext.getSharedPreferences("acad_calllog", Context.MODE_PRIVATE)
             val old = (prefs.getString("log", "") ?: "")
-                .split("\n").filter { it.isNotBlank() }.take(99)
+                .split("\n").filter { it.isNotBlank() }.take(299)
             prefs.edit().putString("log", (listOf("$time | $msg") + old).joinToString("\n")).apply()
         } catch (e: Throwable) {
         }
@@ -113,6 +113,60 @@ object AcadPhone {
         }
         return Result(d, kind, notes, via)
     }
+
+    // Readable form: 0903 811 2389 (mobile) / 021 4475 3604 (landline). Anything else stays as typed.
+    fun pretty(key: String, raw: String): String {
+        if (key.length == 10 && key[0] == '9') {
+            return "0" + key.substring(0, 3) + " " + key.substring(3, 6) + " " + key.substring(6)
+        }
+        if (key.length == 10) {
+            return "0" + key.substring(0, 2) + " " + key.substring(2, 6) + " " + key.substring(6)
+        }
+        return raw
+    }
+}
+
+// Settings kept by the app: numbers of the office itself (no card, no missed-call alert for them).
+object AcadSettings {
+    private fun prefs(c: Context) =
+        c.applicationContext.getSharedPreferences("acad_settings", Context.MODE_PRIVATE)
+
+    @Synchronized
+    fun ignored(c: Context): Set<String> {
+        val s = prefs(c).getString("ignore", "") ?: ""
+        return s.split("\n").map { it.trim() }.filter { it.length >= 7 }.toSet()
+    }
+
+    fun isIgnored(c: Context, key: String): Boolean = key.length >= 7 && ignored(c).contains(key)
+
+    @Synchronized
+    fun setIgnored(c: Context, keys: Collection<String>) {
+        val clean = keys.filter { it.length >= 7 }.toSortedSet()
+        prefs(c).edit().putString("ignore", clean.joinToString("\n")).apply()
+    }
+
+    @Synchronized
+    fun addIgnored(c: Context, key: String) {
+        if (key.length < 7) return
+        val cur = ignored(c).toMutableSet()
+        cur.add(key)
+        setIgnored(c, cur)
+    }
+
+    // One number per line (or separated by , ; ،). Returns how many numbers were saved.
+    fun setFromText(c: Context, text: String): Int {
+        val keys = ArrayList<String>()
+        for (tok in text.split(Regex("[\\n,;،]+"))) {
+            if (tok.isBlank()) continue
+            val key = AcadPhone.normalize(tok).key
+            if (key.length >= 7) keys.add(key)
+        }
+        setIgnored(c, keys)
+        return keys.toSet().size
+    }
+
+    fun displayText(c: Context): String =
+        ignored(c).joinToString("\n") { AcadPhone.pretty(it, it) }
 }
 
 
@@ -177,17 +231,17 @@ object AcadFixer {
     @Synchronized
     fun fix(context: Context, maxRows: Int = 300): String {
         val app = context.applicationContext
-        if (!has(app, Manifest.permission.READ_CONTACTS) ||
-            !has(app, Manifest.permission.READ_CALL_LOG) ||
+        if (!has(app, Manifest.permission.READ_CALL_LOG) ||
             !has(app, Manifest.permission.WRITE_CALL_LOG)
         ) return "NOPERM"
+        val canContacts = has(app, Manifest.permission.READ_CONTACTS)
 
         return try {
             val index = HashMap<String, MutableMap<Long, String>>()
             val numbers = HashMap<String, String>()
             val lookups = HashMap<String, String>()
             val types = HashMap<String, Int>()
-            val cc = app.contentResolver.query(
+            val cc = if (!canContacts) null else app.contentResolver.query(
                 Phone.CONTENT_URI,
                 arrayOf(
                     Phone.CONTACT_ID, Phone.DISPLAY_NAME, Phone.NUMBER,
@@ -226,6 +280,7 @@ object AcadFixer {
             val rows = ArrayList<Row>()
             var checked = 0
             var matched = 0
+            var studOnly = 0
             var sample = "-"
             lc?.use { c ->
                 val iId = c.getColumnIndex(CallLog.Calls._ID)
@@ -241,12 +296,21 @@ object AcadFixer {
                     val num = c.getString(iNum) ?: continue
                     val norm = AcadPhone.normalize(num)
                     val key = norm.key
-                    val m = index[key] ?: continue
-                    // اگر چند مخاطب هستند ولی همه اسم یکسان دارند، یکی حساب می‌شوند
-                    val names = m.values.toSet()
-                    if (names.size != 1) continue
+                    val m = index[key]
+                    val name: String
+                    if (m != null) {
+                        // اگر چند مخاطب هستند ولی همه اسم یکسان دارند، یکی حساب می‌شوند
+                        val names = m.values.toSet()
+                        if (names.size != 1) continue
+                        name = names.first()
+                    } else {
+                        // هنرجویی که در مخاطبین گوشی ذخیره نیست: اسم از فهرست هنرجوهای برنامه
+                        val sn = AcadStudents.find(app, key).map { it.name }.toSet()
+                        if (sn.size != 1) continue
+                        name = sn.first()
+                        studOnly++
+                    }
                     matched++
-                    val name = names.first()
                     val curNn = if (iNn >= 0) c.getString(iNn) else null
                     val curMn = if (iMn >= 0) c.getString(iMn) else null
                     val curLu = if (iLu >= 0) c.getString(iLu) else null
@@ -326,7 +390,7 @@ object AcadFixer {
             }
             lastNeed = rows.size
             lastUpdated = updated
-            "updated $updated of $checked (matched $matched, need ${rows.size}) [$sample]"
+            "updated $updated of $checked (matched $matched, students-only $studOnly, need ${rows.size}) [$sample]"
         } catch (e: Throwable) {
             "ERROR:" + e.javaClass.simpleName
         }
@@ -374,8 +438,7 @@ object AcadStudents {
         val status: String,
         val left: Int,
         val end: String,
-        val owed: Long,
-        val hist: String = ""
+        val owed: Long
     )
 
     @Volatile private var cache: Map<String, List<Student>>? = null
@@ -392,7 +455,7 @@ object AcadStudents {
             val left = if (o.isNull("left")) -1 else o.optInt("left", -1)
             val s = Student(
                 key, o.optString("n"), o.optString("ins"), o.optString("st"),
-                left, o.optString("end"), o.optLong("owed", 0L), o.optString("h")
+                left, o.optString("end"), o.optLong("owed", 0L)
             )
             map.getOrPut(key) { ArrayList() }.add(s)
         }
@@ -544,11 +607,58 @@ object AcadMissed {
     @Synchronized
     fun setDone(c: Context, at: Long) {
         val arr = load(c)
+        var key = ""
         for (i in 0 until arr.length()) {
             val o = arr.getJSONObject(i)
-            if (o.optLong("at") == at) o.put("done", true)
+            if (o.optLong("at") == at) {
+                o.put("done", true)
+                key = o.optString("key")
+            }
         }
         prefs(c).edit().putString("list", arr.toString()).apply()
+        AcadNotify.missedHandled(c, key)
+    }
+
+    @Synchronized
+    fun doneByKey(c: Context, key: String) {
+        val arr = load(c)
+        for (i in 0 until arr.length()) {
+            val o = arr.getJSONObject(i)
+            if (o.optString("key") == key) o.put("done", true)
+        }
+        prefs(c).edit().putString("list", arr.toString()).apply()
+        AcadNotify.missedHandled(c, key)
+    }
+
+    // How many missed calls (not done) this number has.
+    @Synchronized
+    fun countFor(c: Context, key: String): Int {
+        val arr = load(c)
+        for (i in 0 until arr.length()) {
+            val o = arr.getJSONObject(i)
+            if (o.optString("key") == key && !o.optBoolean("done")) return o.optInt("count", 1)
+        }
+        return 0
+    }
+
+    // Open (not done) items for the notification summary: count + up to [max] lines.
+    @Synchronized
+    fun openLines(c: Context, max: Int): Pair<Int, List<String>> {
+        val arr = load(c)
+        val lines = ArrayList<String>()
+        var n = 0
+        for (i in 0 until arr.length()) {
+            val o = arr.getJSONObject(i)
+            if (o.optBoolean("done")) continue
+            n++
+            if (lines.size < max) {
+                val name = o.optString("name")
+                val who = if (name.isNotBlank()) name else AcadPhone.pretty(o.optString("key"), o.optString("raw"))
+                val cnt = o.optInt("count", 1)
+                lines.add(if (cnt > 1) who + " ×" + cnt else who)
+            }
+        }
+        return Pair(n, lines)
     }
 
     @Synchronized
@@ -580,41 +690,7 @@ object AcadCard {
     private val handler = Handler(Looper.getMainLooper())
     private var view: View? = null
     private var wm: WindowManager? = null
-    private val hideRunnable = Runnable { dismiss() }
-
-    // Watchdog: while a call is in progress the card must stay. If the system (or anything else)
-    // takes the window away, it is put back every 2 seconds until the call ends or the user closes it.
-    private class Args(
-        val app: Context,
-        val title: String,
-        val tag: String?,
-        val lines: List<Line>,
-        val stripe: Int,
-        val openPhone: String?,
-        val timeoutMs: Long,
-        val actions: List<Pair<String, String>>
-    )
-
-    private var last: Args? = null
-    private var wanted = false
-    private val watchdog = object : Runnable {
-        override fun run() {
-            val a = last
-            if (!wanted || a == null) return
-            val v = view
-            if (v == null || !v.isAttachedToWindow) {
-                showInternal(a.app, a.title, a.tag, a.lines, a.stripe, a.openPhone, a.timeoutMs, a.actions)
-            }
-            handler.postDelayed(this, 2000L)
-        }
-    }
-
-    // Closes the card for good (user tapped it, call ended, or the safety timeout passed).
-    private fun dismiss() {
-        wanted = false
-        handler.removeCallbacks(watchdog)
-        removeNow()
-    }
+    private val hideRunnable = Runnable { removeNow() }
 
     // Result: POSTED or NOPERM
     fun show(
@@ -629,18 +705,12 @@ object AcadCard {
     ): String {
         val app = context.applicationContext
         if (!Settings.canDrawOverlays(app)) return "NOPERM"
-        handler.post {
-            last = Args(app, title, tag, lines, stripe, openPhone, timeoutMs, actions)
-            wanted = true
-            showInternal(app, title, tag, lines, stripe, openPhone, timeoutMs, actions)
-            handler.removeCallbacks(watchdog)
-            handler.postDelayed(watchdog, 2000L)
-        }
+        handler.post { showInternal(app, title, tag, lines, stripe, openPhone, timeoutMs, actions) }
         return "POSTED"
     }
 
     fun hide() {
-        handler.post { dismiss() }
+        handler.post { removeNow() }
     }
 
     fun hideIn(ms: Long) {
@@ -723,21 +793,7 @@ object AcadCard {
                 return t
             }
 
-            if (!tag.isNullOrBlank()) {
-                // A clear coloured badge: amber for the academy line, grey for personal calls.
-                val academy = tag.startsWith("🏫")
-                val badge = tv(tag, 14f, if (academy) 0xFFFFD54F.toInt() else 0xFFB0B8C6.toInt(), true)
-                val badgeBg = GradientDrawable()
-                badgeBg.setColor(if (academy) 0x33FFD54F else 0x33B0B8C6)
-                badgeBg.cornerRadius = dp(10).toFloat()
-                badge.background = badgeBg
-                badge.setPadding(dp(10), dp(3), dp(10), dp(3))
-                val badgeLp = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
-                )
-                badgeLp.bottomMargin = dp(4)
-                body.addView(badge, badgeLp)
-            }
+            if (!tag.isNullOrBlank()) body.addView(tv(tag, 13f, 0xFFFFD54F.toInt(), false))
             body.addView(tv(title, 24f, Color.WHITE, true))
             for (l in lines) body.addView(tv(l.text, 14f, l.color, false))
 
@@ -759,7 +815,7 @@ object AcadCard {
                     bb.cornerRadius = dp(14).toFloat()
                     b.background = bb
                     b.setOnClickListener {
-                        dismiss()
+                        removeNow()
                         openApp(app, openPhone, code)
                     }
                     val blp = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
@@ -774,14 +830,14 @@ object AcadCard {
             close.textSize = 20f
             close.setTextColor(MUTED)
             close.setPadding(dp(14), dp(8), dp(14), dp(8))
-            close.setOnClickListener { dismiss() }
+            close.setOnClickListener { removeNow() }
             root.addView(
                 close,
                 LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
             )
 
             root.setOnClickListener {
-                dismiss()
+                removeNow()
                 if (!openPhone.isNullOrBlank()) openApp(app, openPhone)
             }
 
@@ -829,29 +885,34 @@ object AcadCard {
     )
 }
 
-// Notifications: fallback for the incoming card (when "display over other apps" is off) and missed-call alerts.
+// Notifications, kept tidy: one channel per kind, missed calls grouped under one summary,
+// quick actions (call back / done / ignore), and automatic clean-up when handled.
 object AcadNotify {
-    private const val CH = "acad_caller"
+    private const val CH_INCOMING = "acad_incoming"
+    private const val CH_MISSED = "acad_missed"
+    private const val CH_NOTES = "acad_notes"
+    private const val OLD_CH = "acad_caller"
+    private const val G_MISSED = "acad_missed_group"
     private const val ID_INCOMING = 7790
-    private const val ID_MISSED = 7799
-    // Quiet channel (no pop-up, no sound) for the "add a note for this call" prompts.
-    private const val CH_NOTE = "acad_call_notes"
+    private const val ID_SUMMARY = 7799
+    private const val ID_NOTE = 20001
 
     private fun ensure(c: Context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         val nm = c.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
-        if (nm.getNotificationChannel(CH) == null) {
-            val ch = NotificationChannel(CH, "تماس‌های ورودی و بی‌پاسخ", NotificationManager.IMPORTANCE_HIGH)
-            ch.setSound(null, null)
-            ch.enableVibration(false)
-            nm.createNotificationChannel(ch)
-        }
-        if (nm.getNotificationChannel(CH_NOTE) == null) {
-            val ch2 = NotificationChannel(CH_NOTE, "یادداشت تماس", NotificationManager.IMPORTANCE_LOW)
-            ch2.setSound(null, null)
-            ch2.enableVibration(false)
-            ch2.setShowBadge(false)
-            nm.createNotificationChannel(ch2)
+        if (nm.getNotificationChannel(CH_MISSED) != null) return
+        val inc = NotificationChannel(CH_INCOMING, "تماس ورودی (وقتی کارت روی صفحه مجاز نیست)", NotificationManager.IMPORTANCE_HIGH)
+        inc.setSound(null, null)
+        inc.enableVibration(false)
+        val mis = NotificationChannel(CH_MISSED, "تماس‌های بی‌پاسخ", NotificationManager.IMPORTANCE_DEFAULT)
+        mis.setSound(null, null)
+        val notes = NotificationChannel(CH_NOTES, "یادداشت بعد از تماس", NotificationManager.IMPORTANCE_LOW)
+        nm.createNotificationChannel(inc)
+        nm.createNotificationChannel(mis)
+        nm.createNotificationChannel(notes)
+        try {
+            nm.deleteNotificationChannel(OLD_CH)
+        } catch (e: Throwable) {
         }
     }
 
@@ -876,11 +937,23 @@ object AcadNotify {
         )
     }
 
+    private fun actionIntent(c: Context, action: String, req: Int, key: String): PendingIntent {
+        val i = Intent(c, AcademyNoteReceiver::class.java)
+        i.action = action
+        i.putExtra("key", key)
+        return PendingIntent.getBroadcast(
+            c, req, i, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+    }
+
+    private fun missedId(key: String): Int = 7800 + (key.hashCode() and 0xFFF)
+
+    // Used only when the on-screen card is not allowed.
     fun incoming(c: Context, title: String, tag: String?, text: String, phone: String) {
         try {
             if (!allowed(c)) return
             ensure(c)
-            val b = NotificationCompat.Builder(c, CH)
+            val b = NotificationCompat.Builder(c, CH_INCOMING)
                 .setSmallIcon(c.applicationInfo.icon)
                 .setContentTitle(title)
                 .setContentText(if (text.isNotBlank()) text else (tag ?: ""))
@@ -898,15 +971,95 @@ object AcadNotify {
         }
     }
 
-    // "Add a note for this call" notification with an inline reply box.
+    fun cancelIncoming(c: Context) {
+        try {
+            NotificationManagerCompat.from(c).cancel(ID_INCOMING)
+        } catch (e: Throwable) {
+        }
+    }
+
+    // Missed call: one notification per number (repeat calls update it) + one group summary.
+    fun missed(c: Context, p: AcadMissed.Pending) {
+        try {
+            if (!allowed(c)) return
+            ensure(c)
+            val dial = AcadMissed.dialNumber(p.key, p.raw)
+            val pretty = AcadPhone.pretty(p.key, p.raw)
+            val who = if (p.name.isNotBlank()) p.name else pretty
+            val cnt = AcadMissed.countFor(c, p.key)
+            val time = SimpleDateFormat("HH:mm", Locale.US).format(Date(p.at))
+            val id = missedId(p.key)
+            val text = "تماس بی‌پاسخ · " + time + (if (cnt > 1) " · ×$cnt" else "")
+            val b = NotificationCompat.Builder(c, CH_MISSED)
+                .setSmallIcon(c.applicationInfo.icon)
+                .setContentTitle(who)
+                .setContentText(text)
+                .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+                .setAutoCancel(true)
+                .setGroup(G_MISSED)
+                .setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_CHILDREN)
+                .addAction(0, "تماس مجدد", dialIntent(c, dial, id + 10000))
+                .addAction(0, "انجام شد", actionIntent(c, AcademyNoteReceiver.ACTION_DONE, id + 20000, p.key))
+                .addAction(0, "نادیده بگیر", actionIntent(c, AcademyNoteReceiver.ACTION_IGNORE, id + 30000, p.key))
+            if (p.name.isNotBlank()) b.setSubText(pretty)
+            val pi = openIntent(c, if (p.name.isNotBlank()) dial else null, id)
+            if (pi != null) b.setContentIntent(pi)
+            NotificationManagerCompat.from(c).notify(id, b.build())
+            missedSummary(c)
+        } catch (e: Throwable) {
+            AcadLog.add(c, "NOTIF ERROR " + e.javaClass.simpleName)
+        }
+    }
+
+    // One collapsed card for all open missed calls ("3 تماس بی‌پاسخ").
+    fun missedSummary(c: Context) {
+        try {
+            val res = AcadMissed.openLines(c, 6)
+            val n = res.first
+            val lines = res.second
+            val mgr = NotificationManagerCompat.from(c)
+            if (n <= 0) {
+                mgr.cancel(ID_SUMMARY)
+                return
+            }
+            if (!allowed(c)) return
+            ensure(c)
+            val style = NotificationCompat.InboxStyle()
+            for (l in lines) style.addLine(l)
+            style.setSummaryText("تماس بی‌پاسخ")
+            val b = NotificationCompat.Builder(c, CH_MISSED)
+                .setSmallIcon(c.applicationInfo.icon)
+                .setContentTitle("$n تماس بی‌پاسخ")
+                .setContentText(lines.joinToString("، "))
+                .setStyle(style)
+                .setGroup(G_MISSED)
+                .setGroupSummary(true)
+                .setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_CHILDREN)
+                .setAutoCancel(true)
+            val pi = openIntent(c, null, ID_SUMMARY)
+            if (pi != null) b.setContentIntent(pi)
+            mgr.notify(ID_SUMMARY, b.build())
+        } catch (e: Throwable) {
+        }
+    }
+
+    // A missed call was handled (in the app or from the notification): remove its notification.
+    fun missedHandled(c: Context, key: String) {
+        try {
+            if (key.isNotEmpty()) NotificationManagerCompat.from(c).cancel(missedId(key))
+            missedSummary(c)
+        } catch (e: Throwable) {
+        }
+    }
+
+    // "Add a note for this call" with an inline reply box. Only one at a time (the newest call).
     fun noteReply(c: Context, o: JSONObject) {
         try {
             if (!allowed(c)) return
             ensure(c)
             val id = o.optLong("id")
             val name = o.optString("name")
-            val who = if (name.isNotBlank()) name else o.optString("key")
-            val nid = AcademyNoteReceiver.notifId(id)
+            val who = if (name.isNotBlank()) name else AcadPhone.pretty(o.optString("key"), o.optString("key"))
             val ri = androidx.core.app.RemoteInput.Builder(AcademyNoteReceiver.KEY)
                 .setLabel("یادداشت تماس")
                 .build()
@@ -915,11 +1068,11 @@ object AcadNotify {
             i.putExtra("id", id)
             val flags = PendingIntent.FLAG_UPDATE_CURRENT or
                 (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0)
-            val pi = PendingIntent.getBroadcast(c, nid, i, flags)
+            val pi = PendingIntent.getBroadcast(c, ID_NOTE, i, flags)
             val action = NotificationCompat.Action.Builder(0, "ثبت یادداشت", pi)
                 .addRemoteInput(ri)
                 .build()
-            val b = NotificationCompat.Builder(c, CH_NOTE)
+            val b = NotificationCompat.Builder(c, CH_NOTES)
                 .setSmallIcon(c.applicationInfo.icon)
                 .setContentTitle("یادداشت تماس با $who")
                 .setContentText("برای ثبت یادداشت، دکمه را بزنید")
@@ -928,55 +1081,23 @@ object AcadNotify {
                 .setAutoCancel(true)
                 .setTimeoutAfter(1800000L)
                 .addAction(action)
-            NotificationManagerCompat.from(c).notify(nid, b.build())
+            NotificationManagerCompat.from(c).notify(ID_NOTE, b.build())
+            c.applicationContext.getSharedPreferences("acad_notif", Context.MODE_PRIVATE)
+                .edit().putLong("noteCall", id).apply()
         } catch (e: Throwable) {
             AcadLog.add(c, "NOTE NOTIF ERROR " + e.javaClass.simpleName)
         }
     }
 
-    fun cancelIncoming(c: Context) {
+    // The note was written (here or inside the app): remove the prompt if it belongs to that call.
+    fun cancelNote(c: Context, id: Long) {
         try {
-            NotificationManagerCompat.from(c).cancel(ID_INCOMING)
-        } catch (e: Throwable) {
-        }
-    }
-
-    // One summary notification for all unhandled missed calls (updated in place).
-    fun missed(c: Context, p: AcadMissed.Pending) {
-        try {
-            if (!allowed(c)) return
-            ensure(c)
-            val dial = AcadMissed.dialNumber(p.key, p.raw)
-            val arr = JSONArray(AcadMissed.listJson(c))
-            val open = ArrayList<JSONObject>()
-            for (i in 0 until arr.length()) {
-                val o = arr.optJSONObject(i) ?: continue
-                if (!o.optBoolean("done")) open.add(o)
+            val p = c.applicationContext.getSharedPreferences("acad_notif", Context.MODE_PRIVATE)
+            if (p.getLong("noteCall", -1L) == id) {
+                NotificationManagerCompat.from(c).cancel(ID_NOTE)
+                p.edit().remove("noteCall").apply()
             }
-            val n = if (open.isEmpty()) 1 else open.size
-            val style = NotificationCompat.InboxStyle()
-            for (o in open.take(6)) {
-                val nm = o.optString("name")
-                val who = if (nm.isNotBlank()) nm else o.optString("dial")
-                val cnt = o.optInt("count", 1)
-                style.addLine(if (cnt > 1) who + " ×" + cnt else who)
-            }
-            if (open.size > 6) style.setSummaryText("و " + (open.size - 6) + " مورد دیگر")
-            val last = if (p.name.isNotBlank()) p.name else dial
-            val b = NotificationCompat.Builder(c, CH)
-                .setSmallIcon(c.applicationInfo.icon)
-                .setContentTitle("📞 " + n + " تماس بی‌پاسخ")
-                .setContentText(last)
-                .setStyle(style)
-                .setPriority(NotificationCompat.PRIORITY_DEFAULT)
-                .setOnlyAlertOnce(true)
-                .setAutoCancel(true)
-                .addAction(0, "تماس مجدد", dialIntent(c, dial, ID_MISSED))
-            val pi = openIntent(c, null, ID_MISSED)
-            if (pi != null) b.setContentIntent(pi)
-            NotificationManagerCompat.from(c).notify(ID_MISSED, b.build())
         } catch (e: Throwable) {
-            AcadLog.add(c, "NOTIF ERROR " + e.javaClass.simpleName)
         }
     }
 }
@@ -1143,6 +1264,7 @@ object AcadHistory {
         val seen = HashSet<Long>()
         for (i in 0 until existing.length()) seen.add(existing.getJSONObject(i).optLong("id"))
         var maxId = prefs(app).getLong("lastId", 0L)
+        val ignored = AcadSettings.ignored(app)
         val projection = arrayOf(
             CallLog.Calls._ID, CallLog.Calls.NUMBER, CallLog.Calls.TYPE, CallLog.Calls.DATE, CallLog.Calls.DURATION
         )
@@ -1161,6 +1283,7 @@ object AcadHistory {
                 val raw = cur.getString(iNum) ?: ""
                 if (raw.isBlank()) continue
                 val n = AcadPhone.normalize(raw)
+                if (ignored.contains(n.key)) continue
                 val students = AcadStudents.find(app, n.key)
                 if (students.isEmpty() && n.notes != "21") continue
                 val o = JSONObject()
@@ -1256,30 +1379,42 @@ object AcadHistory {
                 break
             }
         }
-        if (ok) prefs(c).edit().putString("list", arr.toString()).apply()
+        if (ok) {
+            prefs(c).edit().putString("list", arr.toString()).apply()
+            AcadNotify.cancelNote(c, id)
+        }
         return ok
     }
 }
 
-// Receives the text typed into the "call note" notification (inline reply) and stores it.
+// Buttons of our notifications: inline note reply, "done" and "ignore" for missed calls.
 class AcademyNoteReceiver : BroadcastReceiver() {
 
     companion object {
         const val ACTION = "com.webtoapp.ACAD_CALL_NOTE"
+        const val ACTION_DONE = "com.webtoapp.ACAD_MISSED_DONE"
+        const val ACTION_IGNORE = "com.webtoapp.ACAD_MISSED_IGNORE"
         const val KEY = "acad_note_text"
-
-        fun notifId(callId: Long): Int = 20000 + (callId % 10000L).toInt()
     }
 
     override fun onReceive(context: Context, intent: Intent) {
         try {
-            if (intent.action != ACTION) return
             val app = context.applicationContext
-            val id = intent.getLongExtra("id", 0L)
-            val text = androidx.core.app.RemoteInput.getResultsFromIntent(intent)
-                ?.getCharSequence(KEY)?.toString() ?: ""
-            if (id != 0L && text.isNotBlank()) AcadHistory.setNote(app, id, text)
-            NotificationManagerCompat.from(app).cancel(notifId(id))
+            when (intent.action) {
+                ACTION -> {
+                    val id = intent.getLongExtra("id", 0L)
+                    val text = androidx.core.app.RemoteInput.getResultsFromIntent(intent)
+                        ?.getCharSequence(KEY)?.toString() ?: ""
+                    if (id != 0L && text.isNotBlank()) AcadHistory.setNote(app, id, text)
+                    AcadNotify.cancelNote(app, id)
+                }
+                ACTION_DONE -> AcadMissed.doneByKey(app, intent.getStringExtra("key") ?: "")
+                ACTION_IGNORE -> {
+                    val key = intent.getStringExtra("key") ?: ""
+                    AcadSettings.addIgnored(app, key)
+                    AcadMissed.doneByKey(app, key)
+                }
+            }
         } catch (e: Throwable) {
         }
     }
@@ -1287,7 +1422,7 @@ class AcademyNoteReceiver : BroadcastReceiver() {
 
 // Diagnostics for the page (NativeBridge.callerIdStatus).
 object AcadStatus {
-    const val BUILD = "acad-2026-12-04.2"
+    const val BUILD = "acad-2026-12-08.4"
 
     @Suppress("DEPRECATION")
     private fun receiverDeclared(app: Context, simpleName: String): Boolean = try {
@@ -1295,6 +1430,30 @@ object AcadStatus {
         pi.receivers?.any { it.name.endsWith(simpleName) } == true
     } catch (e: Throwable) {
         false
+    }
+
+    // Permissions the installed APK never asked for (the export step dropped them). Short names.
+    @Suppress("DEPRECATION")
+    private fun missingDeclared(app: Context): JSONArray {
+        val out = JSONArray()
+        try {
+            val pi = app.packageManager.getPackageInfo(app.packageName, PackageManager.GET_PERMISSIONS)
+            val have = (pi.requestedPermissions ?: emptyArray<String>()).toSet()
+            val want = arrayOf(
+                Manifest.permission.READ_PHONE_STATE,
+                Manifest.permission.READ_CALL_LOG,
+                Manifest.permission.WRITE_CALL_LOG,
+                Manifest.permission.READ_CONTACTS,
+                Manifest.permission.SYSTEM_ALERT_WINDOW,
+                Manifest.permission.POST_NOTIFICATIONS
+            )
+            for (perm in want) {
+                if (perm == Manifest.permission.POST_NOTIFICATIONS && Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) continue
+                if (!have.contains(perm)) out.put(perm.substringAfterLast('.'))
+            }
+        } catch (e: Throwable) {
+        }
+        return out
     }
 
     private fun batteryOk(app: Context): Boolean = try {
@@ -1318,11 +1477,15 @@ object AcadStatus {
         o.put("contacts", has(Manifest.permission.READ_CONTACTS))
         o.put("notif", AcadNotify.allowed(app))
         o.put("battery", batteryOk(app))
+        o.put("declaredMissing", missingDeclared(app))
         o.put("students", AcadStudents.count(app))
         o.put("missed", AcadMissed.openCount(app))
         o.put("history", AcadHistory.count(app))
         o.put("notePrompt", AcadHistory.promptOn(app))
-        o.put("log", AcadLog.tail(app, 10))
+        val rcv = AcadLog.tail(app, 300).split("\n").filter { it.contains("RCV ") || it.contains("IGNORED") }.take(5)
+        val logText = AcadLog.tail(app, 10) +
+            (if (rcv.isNotEmpty()) "\n——— آخرین تماس‌های ورودی ———\n" + rcv.joinToString("\n") else "")
+        o.put("log", logText)
         return o.toString()
     }
 }
@@ -1364,8 +1527,7 @@ class AcademyCallReceiver : BroadcastReceiver() {
                 lastNumber = null
                 AcadMissed.answered(app)
                 AcadNotify.cancelIncoming(app)
-                // The card stays until the call ends (IDLE hides it); 1 hour is only a safety net.
-                AcadCard.hideIn(3_600_000L)
+                AcadCard.hideIn(8000L)
             } else if (state == TelephonyManager.EXTRA_STATE_IDLE) {
                 lastNumber = null
                 AcadCard.hide()
@@ -1384,7 +1546,7 @@ class AcademyCallReceiver : BroadcastReceiver() {
                             for (o in fresh) {
                                 val endAt = o.optLong("at") + o.optInt("dur") * 1000L
                                 val recent = System.currentTimeMillis() - endAt < 300000L
-                                if (AcadHistory.promptOn(app) && recent && o.optInt("dur") > 0 &&
+                                if (AcadHistory.promptOn(app) && recent && o.optInt("dur") >= 20 &&
                                     o.optString("name").isNotBlank()
                                 ) {
                                     AcadNotify.noteReply(app, o)
@@ -1420,7 +1582,7 @@ class AcademyCallReceiver : BroadcastReceiver() {
         } else {
             emptyList()
         }
-        val r = AcadCard.show(app, title, tag, lines, stripe, mobile, 3_600_000L, acts)
+        val r = AcadCard.show(app, title, tag, lines, stripe, mobile, 60000L, acts)
         if (r == "NOPERM") {
             AcadNotify.incoming(app, title, tag, lines.joinToString("\n") { it.text }, mobile)
             return "NOTIF"
@@ -1428,13 +1590,16 @@ class AcademyCallReceiver : BroadcastReceiver() {
         return r
     }
 
-    private fun handleIncoming(app: Context, raw: String) {
+    private fun handleIncoming(app: Context, raw: String): String {
         val n = AcadPhone.normalize(raw)
+        if (AcadSettings.isIgnored(app, n.key)) {
+            AcadLog.add(app, "IGNORED " + n.key)
+            return "IGNORED"
+        }
         val m = AcadContacts.match(app, n)
 
         val has21 = n.notes == "21"
-        // Make it obvious at the moment of the call: forwarded academy line vs. the personal number.
-        val label = if (has21) "🏫 تماس از طرف آموزشگاه · کاری" else "👤 تماس شخصی"
+        val label = if (has21) "تماس دفتر آموزشگاه" else null
         val mobile = if (n.kind == "MOBILE") "0" + n.key else raw
 
         var overlay = "-"
@@ -1458,7 +1623,6 @@ class AcademyCallReceiver : BroadcastReceiver() {
                     lines.add(AcadCard.Line("بدهی " + String.format(Locale.US, "%,d", s.owed), AcadCard.RED))
                 }
                 if (s.end.isNotBlank()) lines.add(AcadCard.Line("پایان ترم: " + s.end, AcadCard.MUTED))
-                if (s.hist.isNotBlank()) lines.add(AcadCard.Line("سوابق: " + s.hist, AcadCard.MUTED))
                 stripe = if (s.owed > 0) AcadCard.RED else if (s.left in 0..2) AcadCard.AMBER else AcadCard.GREEN
             } else {
                 lines.add(AcadCard.Line("چند هنرجو با این شماره", AcadCard.TEXT))
@@ -1473,17 +1637,17 @@ class AcademyCallReceiver : BroadcastReceiver() {
                 app, "چند مخاطب مشابه", label,
                 listOf(AcadCard.Line(m.detail, AcadCard.TEXT)), AcadCard.GRAY, mobile
             )
-        } else if (m.status == "NONE" && has21 && n.kind == "MOBILE") {
+        } else if ((m.status == "NONE" || m.status == "ERROR") && has21 && n.kind == "MOBILE") {
             overlay = deliver(
                 app, "شماره‌ی جدید؟", label,
-                listOf(AcadCard.Line("0" + n.key, AcadCard.TEXT)), AcadCard.BLUE, mobile
+                listOf(AcadCard.Line(AcadPhone.pretty(n.key, raw), AcadCard.TEXT)), AcadCard.BLUE, mobile
             )
-        } else if (m.status == "NONE" && n.kind == "MOBILE") {
-            // Unknown number calling the personal line directly: show the card too, so the
-            // "personal" badge and the quick-send buttons are available during this call.
+        }
+
+        if (overlay == "-" && has21) {
             overlay = deliver(
-                app, "شماره‌ی ناشناس", label,
-                listOf(AcadCard.Line("0" + n.key, AcadCard.TEXT)), AcadCard.GRAY, mobile
+                app, "تماس از خط آموزشگاه", label,
+                listOf(AcadCard.Line(AcadPhone.pretty(n.key, raw), AcadCard.TEXT)), AcadCard.BLUE, mobile
             )
         }
 
@@ -1499,5 +1663,16 @@ class AcademyCallReceiver : BroadcastReceiver() {
             app,
             "RCV RAW=$raw | KEY=${n.key} | KIND=${n.kind} | OFFICE=$has21 | STUDENT=${students.size} | MATCH=$matchText | CARD=$overlay"
         )
+        return overlay
+    }
+
+    // Same path as a real ringing call, used by the in-app test. Nothing stays pending afterwards.
+    fun simulate(context: Context, raw: String): String {
+        val app = context.applicationContext
+        AcadLog.add(app, "SIMULATE " + raw)
+        val r = handleIncoming(app, raw)
+        AcadMissed.answered(app)
+        AcadCard.hideIn(8000L)
+        return r
     }
 }
