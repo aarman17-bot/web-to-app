@@ -438,7 +438,8 @@ object AcadStudents {
         val status: String,
         val left: Int,
         val end: String,
-        val owed: Long
+        val owed: Long,
+        val teacher: String = ""
     )
 
     @Volatile private var cache: Map<String, List<Student>>? = null
@@ -455,7 +456,7 @@ object AcadStudents {
             val left = if (o.isNull("left")) -1 else o.optInt("left", -1)
             val s = Student(
                 key, o.optString("n"), o.optString("ins"), o.optString("st"),
-                left, o.optString("end"), o.optLong("owed", 0L)
+                left, o.optString("end"), o.optLong("owed", 0L), o.optString("tn")
             )
             map.getOrPut(key) { ArrayList() }.add(s)
         }
@@ -692,7 +693,7 @@ object AcadCard {
     private var wm: WindowManager? = null
     private val hideRunnable = Runnable { removeNow() }
 
-    // Result: POSTED or NOPERM
+    // Result: POSTED, NOPERM or ERROR:<kind>:<message>  (the real outcome of drawing the card)
     fun show(
         context: Context,
         title: String,
@@ -705,8 +706,20 @@ object AcadCard {
     ): String {
         val app = context.applicationContext
         if (!Settings.canDrawOverlays(app)) return "NOPERM"
-        handler.post { showInternal(app, title, tag, lines, stripe, openPhone, timeoutMs, actions) }
-        return "POSTED"
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            return showInternal(app, title, tag, lines, stripe, openPhone, timeoutMs, actions)
+        }
+        val latch = java.util.concurrent.CountDownLatch(1)
+        val box = arrayOfNulls<String>(1)
+        handler.post {
+            box[0] = showInternal(app, title, tag, lines, stripe, openPhone, timeoutMs, actions)
+            latch.countDown()
+        }
+        try {
+            latch.await(2, java.util.concurrent.TimeUnit.SECONDS)
+        } catch (e: InterruptedException) {
+        }
+        return box[0] ?: "ERROR:Timeout:main thread did not draw the card"
     }
 
     fun hide() {
@@ -753,7 +766,7 @@ object AcadCard {
         openPhone: String?,
         timeoutMs: Long,
         actions: List<Pair<String, String>>
-    ) {
+    ): String {
         try {
             removeNow()
             val dm = app.resources.displayMetrics
@@ -864,8 +877,11 @@ object AcadCard {
             wm = manager
             view = root
             handler.postDelayed(hideRunnable, timeoutMs)
+            return "POSTED"
         } catch (e: Throwable) {
-            AcadLog.add(app, "OVERLAY ERROR " + e.javaClass.simpleName)
+            val msg = "ERROR:" + e.javaClass.simpleName + ":" + (e.message ?: "").replace("\n", " ").take(80)
+            AcadLog.add(app, "OVERLAY " + msg)
+            return msg
         }
     }
 
@@ -875,7 +891,8 @@ object AcadCard {
         "کارت آزمایشی",
         "تماس دفتر آموزشگاه",
         listOf(
-            Line("پیانو · ترم فعال", TEXT),
+            Line("پیانو · استاد آرمان", TEXT),
+            Line("ترم فعال", MUTED),
             Line("مانده 2 جلسه", AMBER),
             Line("بدهی 1,500,000", RED)
         ),
@@ -1422,7 +1439,7 @@ class AcademyNoteReceiver : BroadcastReceiver() {
 
 // Diagnostics for the page (NativeBridge.callerIdStatus).
 object AcadStatus {
-    const val BUILD = "acad-2026-12-08.4"
+    const val BUILD = "acad-2026-12-09.6"
 
     @Suppress("DEPRECATION")
     private fun receiverDeclared(app: Context, simpleName: String): Boolean = try {
@@ -1583,9 +1600,9 @@ class AcademyCallReceiver : BroadcastReceiver() {
             emptyList()
         }
         val r = AcadCard.show(app, title, tag, lines, stripe, mobile, 60000L, acts)
-        if (r == "NOPERM") {
+        if (r == "NOPERM" || r.startsWith("ERROR")) {
             AcadNotify.incoming(app, title, tag, lines.joinToString("\n") { it.text }, mobile)
-            return "NOTIF"
+            return if (r == "NOPERM") "NOTIF" else "NOTIF(" + r + ")"
         }
         return r
     }
@@ -1612,8 +1629,11 @@ class AcademyCallReceiver : BroadcastReceiver() {
             var stripe = AcadCard.GRAY
             if (students.size == 1) {
                 val s = students[0]
-                val a = listOf(s.instrument, s.status).filter { it.isNotBlank() }.joinToString(" · ")
+                val tn = s.teacher.trim()
+                val teachText = if (tn.isEmpty()) "" else if (tn.startsWith("استاد")) tn else "استاد $tn"
+                val a = listOf(s.instrument, teachText).filter { it.isNotBlank() }.joinToString(" · ")
                 if (a.isNotEmpty()) lines.add(AcadCard.Line(a, AcadCard.TEXT))
+                if (s.status.isNotBlank()) lines.add(AcadCard.Line(s.status, AcadCard.MUTED))
                 if (s.left >= 0) {
                     lines.add(
                         AcadCard.Line("مانده " + s.left + " جلسه", if (s.left <= 2) AcadCard.AMBER else AcadCard.TEXT)
