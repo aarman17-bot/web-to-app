@@ -73,8 +73,23 @@ jobs:
   package-apks:
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: standard
+            task: ":app:assembleStandardRelease"
+            path: "app/build/outputs/apk/standard/**/*.apk"
+          - name: shell
+            task: ":shell:assembleRelease"
+            path: "shell/build/outputs/apk/**/*.apk"
     steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          df -h /
+
       - name: Download code
         uses: actions/checkout@v6
 
@@ -122,20 +137,20 @@ jobs:
             echo "signing.keyPassword=$KEY_PASSWORD"
           } >> local.properties
 
-      - name: Build APKs
+      - name: Build APKs (${{ matrix.name }})
         run: |
           ./gradlew --no-daemon --no-configuration-cache \
+            -Dorg.gradle.jvmargs="-Xmx6g -XX:MaxMetaspaceSize=1g -XX:+UseParallelGC" \
+            -Dorg.gradle.parallel=true \
+            -Dorg.gradle.workers.max=4 \
             -Dkotlin.compiler.execution.strategy=in-process \
             -PallowDebugSignedRelease=true \
-            :shell:assembleRelease \
-            :app:assembleStandardRelease
+            ${{ matrix.task }}
 
-      - name: Upload standard APKs
+      - name: Upload APKs (${{ matrix.name }})
         uses: actions/upload-artifact@v4
         with:
-          name: standard-apks-${{ github.run_number }}
-          path: |
-            app/build/outputs/apk/standard/**/*.apk
-            shell/build/outputs/apk/**/*.apk
+          name: ${{ matrix.name }}-apks-${{ github.run_number }}
+          path: ${{ matrix.path }}
           if-no-files-found: error
           retention-days: 14
