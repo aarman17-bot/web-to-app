@@ -8,6 +8,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.media.MediaPlayer
 import android.os.Build
@@ -22,8 +23,6 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import com.webtoapp.core.logging.AppLogger
 import java.io.File
-import java.text.SimpleDateFormat
-import java.util.Date
 import java.util.Locale
 
 class BridgeAlarmReceiver : BroadcastReceiver() {
@@ -96,16 +95,6 @@ class BridgeAlarmReceiver : BroadcastReceiver() {
         private const val SMS_KEY_AUTO = "auto_enabled"
         private const val SMS_KEY_SENT = "sent_tags"
 
-        // ---- One summary notification for all automatic SMS --------------------
-        // Instead of one notification per sent SMS, a single quiet notification is
-        // updated in place: "N SMS sent today" plus the latest lines.
-        private const val SUM_CHANNEL_ID = "auto_sms_summary"
-        private const val SUM_NOTIF_ID = 910001
-        private const val SUM_KEY_DAY = "sum_day"
-        private const val SUM_KEY_COUNT = "sum_count"
-        private const val SUM_KEY_LINES = "sum_lines"
-        private const val SUM_MAX_LINES = 8
-
         private fun smsPrefs(context: Context) =
             context.applicationContext.getSharedPreferences(SMS_PREFS, Context.MODE_PRIVATE)
 
@@ -115,6 +104,55 @@ class BridgeAlarmReceiver : BroadcastReceiver() {
 
         fun isAutoSmsEnabled(context: Context): Boolean =
             smsPrefs(context).getBoolean(SMS_KEY_AUTO, false)
+
+        // ---- Sound output choice for the manager bell: "auto" | "speaker" | "bluetooth" ----
+        private const val AUDIO_PREFS = "bridge_audio_prefs"
+        private const val KEY_BELL_OUTPUT = "bell_output"
+
+        private fun audioPrefs(context: Context) =
+            context.applicationContext.getSharedPreferences(AUDIO_PREFS, Context.MODE_PRIVATE)
+
+        fun setBellOutput(context: Context, mode: String): Boolean {
+            if (mode != "auto" && mode != "speaker" && mode != "bluetooth") return false
+            audioPrefs(context).edit().putString(KEY_BELL_OUTPUT, mode).apply()
+            return true
+        }
+
+        fun getBellOutput(context: Context): String {
+            val m = audioPrefs(context).getString(KEY_BELL_OUTPUT, "auto") ?: "auto"
+            return if (m == "speaker" || m == "bluetooth") m else "auto"
+        }
+
+        private fun outputDevices(context: Context): Array<AudioDeviceInfo> {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return emptyArray()
+            return try {
+                val am = context.applicationContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                am?.getDevices(AudioManager.GET_DEVICES_OUTPUTS) ?: emptyArray()
+            } catch (_: Exception) {
+                emptyArray()
+            }
+        }
+
+        // A2DP (media) and BLE audio (types 26 = BLE headset, 27 = BLE speaker, API 31+).
+        // SCO is skipped on purpose: it is the low-quality phone-call link.
+        private fun isBluetoothOutputTarget(d: AudioDeviceInfo): Boolean {
+            val t = d.type
+            return t == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+                (Build.VERSION.SDK_INT >= 31 && (t == 26 || t == 27))
+        }
+
+        fun isBluetoothOutputConnected(context: Context): Boolean =
+            outputDevices(context).any { isBluetoothOutputTarget(it) }
+
+        private fun findOutputDevice(context: Context, mode: String): AudioDeviceInfo? {
+            if (mode == "auto") return null
+            val list = outputDevices(context)
+            return if (mode == "speaker") {
+                list.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+            } else {
+                list.firstOrNull { isBluetoothOutputTarget(it) }
+            }
+        }
 
         @Synchronized
         fun markSmsSent(context: Context, tag: String) {
@@ -133,77 +171,6 @@ class BridgeAlarmReceiver : BroadcastReceiver() {
             val set = HashSet(prefs.getStringSet(SMS_KEY_SENT, emptySet()) ?: emptySet())
             set.removeAll(tags.toSet())
             prefs.edit().putStringSet(SMS_KEY_SENT, set).apply()
-        }
-
-        /**
-         * Adds one line to today's automatic-SMS summary and (re)posts the single
-         * quiet summary notification. The counter restarts every day.
-         */
-        @Synchronized
-        fun postSmsSummary(context: Context, line: String) {
-            try {
-                val p = smsPrefs(context)
-                val day = SimpleDateFormat("yyyyMMdd", Locale.US).format(Date())
-                var count = p.getInt(SUM_KEY_COUNT, 0)
-                var lines: List<String> = (p.getString(SUM_KEY_LINES, "") ?: "")
-                    .split('\n').filter { it.isNotBlank() }
-                if (p.getString(SUM_KEY_DAY, "") != day) {
-                    count = 0
-                    lines = emptyList()
-                }
-                count += 1
-                lines = (listOf(line.replace('\n', ' ')) + lines).take(SUM_MAX_LINES)
-                p.edit()
-                    .putString(SUM_KEY_DAY, day)
-                    .putInt(SUM_KEY_COUNT, count)
-                    .putString(SUM_KEY_LINES, lines.joinToString("\n"))
-                    .apply()
-
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                    ContextCompat.checkSelfPermission(
-                        context, android.Manifest.permission.POST_NOTIFICATIONS
-                    ) != android.content.pm.PackageManager.PERMISSION_GRANTED
-                ) return
-
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
-                    if (manager != null && manager.getNotificationChannel(SUM_CHANNEL_ID) == null) {
-                        val ch = NotificationChannel(
-                            SUM_CHANNEL_ID, "خلاصه‌ی پیامک‌های خودکار", NotificationManager.IMPORTANCE_LOW
-                        ).apply {
-                            description = "یک اعلان بی‌صدا که تعداد پیامک‌های خودکارِ امروز را نشان می‌دهد."
-                            setSound(null, null)
-                            enableVibration(false)
-                            setShowBadge(false)
-                        }
-                        manager.createNotificationChannel(ch)
-                    }
-                }
-
-                val launch = context.packageManager
-                    .getLaunchIntentForPackage(context.packageName)
-                    ?.apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP) }
-                val pi = if (launch != null) PendingIntent.getActivity(
-                    context, SUM_NOTIF_ID, launch,
-                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-                ) else null
-
-                val style = NotificationCompat.InboxStyle()
-                lines.forEach { style.addLine(it) }
-                val n = NotificationCompat.Builder(context, SUM_CHANNEL_ID)
-                    .setSmallIcon(context.applicationInfo.icon)
-                    .setContentTitle("✉️ $count پیامک خودکار ارسال شد (امروز)")
-                    .setContentText(lines.first())
-                    .setStyle(style)
-                    .setAutoCancel(true)
-                    .setOnlyAlertOnce(true)
-                    .setPriority(NotificationCompat.PRIORITY_LOW)
-                    .apply { if (pi != null) setContentIntent(pi) }
-                    .build()
-                NotificationManagerCompat.from(context).notify(SUM_NOTIF_ID, n)
-            } catch (e: Exception) {
-                AppLogger.e(TAG, "Failed to post SMS summary", e)
-            }
         }
 
         @Suppress("DEPRECATION")
@@ -447,6 +414,9 @@ class BridgeAlarmReceiver : BroadcastReceiver() {
                 .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
                 .build()
 
+            // null = let Android decide (auto, or the chosen device is not connected -> phone)
+            val outDev: AudioDeviceInfo? = try { findOutputDevice(app, getBellOutput(app)) } catch (_: Exception) { null }
+
             fun speakNow() {
                 if (speak.isBlank() || finished) {
                     finish()
@@ -496,6 +466,9 @@ class BridgeAlarmReceiver : BroadcastReceiver() {
                 val player = MediaPlayer()
                 try {
                     player.setAudioAttributes(attrs)
+                    if (outDev != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        try { player.setPreferredDevice(outDev) } catch (_: Exception) {}
+                    }
                     player.setDataSource(f.absolutePath)
                     player.setVolume(volume, volume)
                     player.setOnCompletionListener { mp ->
@@ -678,8 +651,10 @@ class BridgeAlarmReceiver : BroadcastReceiver() {
                 val result = sendSmsNow(context, smsPhone, smsBody)
                 if (result == "sent") {
                     if (tag.isNotBlank()) markSmsSent(context, tag)
-                    // One quiet summary notification instead of one per SMS.
-                    postSmsSummary(context, title)
+                    postNotification(
+                        context, "✉️ پیامک خودکار ارسال شد", title, "sms_done_$tag",
+                        DEFAULT_CHANNEL_ID, "", true, 0L
+                    )
                     AppLogger.d(TAG, "Auto SMS sent: tag=$tag")
                     return
                 }
