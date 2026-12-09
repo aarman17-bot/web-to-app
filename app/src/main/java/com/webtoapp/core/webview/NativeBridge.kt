@@ -1899,6 +1899,35 @@ await WtaDirectory.write('exports/image.png', pngBytes);
         }
     }
 
+    /** Where the manager bell plays: "auto", "speaker" (phone) or "bluetooth". Saved natively, used by the alarm receiver. */
+    @JavascriptInterface
+    fun setBellOutput(mode: String): Boolean {
+        if (!capabilities.notificationScheduled) return false
+        return try {
+            BridgeAlarmReceiver.setBellOutput(context, mode.trim().lowercase())
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    @JavascriptInterface
+    fun getBellOutput(): String = try {
+        BridgeAlarmReceiver.getBellOutput(context)
+    } catch (e: Exception) {
+        "auto"
+    }
+
+    /** JSON: {"mode":"auto|speaker|bluetooth","bluetooth":true|false} (bluetooth = a media Bluetooth device is connected). */
+    @JavascriptInterface
+    fun getBellOutputStatus(): String = try {
+        org.json.JSONObject()
+            .put("mode", BridgeAlarmReceiver.getBellOutput(context))
+            .put("bluetooth", BridgeAlarmReceiver.isBluetoothOutputConnected(context))
+            .toString()
+    } catch (e: Exception) {
+        "{}"
+    }
+
     @JavascriptInterface
     fun deleteBridgeSound(key: String): Boolean {
         if (!capabilities.notificationScheduled) return false
