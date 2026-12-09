@@ -1029,6 +1029,7 @@ await WtaDirectory.write('exports/image.png', pngBytes);
                 perms.add(android.Manifest.permission.READ_PHONE_STATE)
                 perms.add(android.Manifest.permission.READ_CALL_LOG)
                 perms.add(android.Manifest.permission.READ_CONTACTS)
+                perms.add(android.Manifest.permission.WRITE_CONTACTS)
                 perms.add(android.Manifest.permission.SEND_SMS)
                 perms.add(android.Manifest.permission.RECEIVE_SMS)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -1147,6 +1148,14 @@ await WtaDirectory.write('exports/image.png', pngBytes);
         true
     } catch (e: Exception) {
         false
+    }
+
+    /** Creates contacts for students that are not saved in the phone. Returns OK:<created>:<skipped>, NOPERM or ERROR:<kind>. */
+    @JavascriptInterface
+    fun syncStudentContacts(): String = try {
+        com.webtoapp.core.notification.AcadContactSync.sync(context)
+    } catch (e: Exception) {
+        "ERROR:" + e.javaClass.simpleName
     }
 
     /** Battery: ask to exempt the app from optimisation (falls back to the system list). */
