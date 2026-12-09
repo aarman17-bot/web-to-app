@@ -8,6 +8,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.media.MediaPlayer
 import android.os.Build
@@ -103,6 +104,55 @@ class BridgeAlarmReceiver : BroadcastReceiver() {
 
         fun isAutoSmsEnabled(context: Context): Boolean =
             smsPrefs(context).getBoolean(SMS_KEY_AUTO, false)
+
+        // ---- Sound output choice for the manager bell: "auto" | "speaker" | "bluetooth" ----
+        private const val AUDIO_PREFS = "bridge_audio_prefs"
+        private const val KEY_BELL_OUTPUT = "bell_output"
+
+        private fun audioPrefs(context: Context) =
+            context.applicationContext.getSharedPreferences(AUDIO_PREFS, Context.MODE_PRIVATE)
+
+        fun setBellOutput(context: Context, mode: String): Boolean {
+            if (mode != "auto" && mode != "speaker" && mode != "bluetooth") return false
+            audioPrefs(context).edit().putString(KEY_BELL_OUTPUT, mode).apply()
+            return true
+        }
+
+        fun getBellOutput(context: Context): String {
+            val m = audioPrefs(context).getString(KEY_BELL_OUTPUT, "auto") ?: "auto"
+            return if (m == "speaker" || m == "bluetooth") m else "auto"
+        }
+
+        private fun outputDevices(context: Context): Array<AudioDeviceInfo> {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return emptyArray()
+            return try {
+                val am = context.applicationContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                am?.getDevices(AudioManager.GET_DEVICES_OUTPUTS) ?: emptyArray()
+            } catch (_: Exception) {
+                emptyArray()
+            }
+        }
+
+        // A2DP (media) and BLE audio (types 26 = BLE headset, 27 = BLE speaker, API 31+).
+        // SCO is skipped on purpose: it is the low-quality phone-call link.
+        private fun isBluetoothOutputTarget(d: AudioDeviceInfo): Boolean {
+            val t = d.type
+            return t == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+                (Build.VERSION.SDK_INT >= 31 && (t == 26 || t == 27))
+        }
+
+        fun isBluetoothOutputConnected(context: Context): Boolean =
+            outputDevices(context).any { isBluetoothOutputTarget(it) }
+
+        private fun findOutputDevice(context: Context, mode: String): AudioDeviceInfo? {
+            if (mode == "auto") return null
+            val list = outputDevices(context)
+            return if (mode == "speaker") {
+                list.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+            } else {
+                list.firstOrNull { isBluetoothOutputTarget(it) }
+            }
+        }
 
         @Synchronized
         fun markSmsSent(context: Context, tag: String) {
@@ -364,6 +414,9 @@ class BridgeAlarmReceiver : BroadcastReceiver() {
                 .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
                 .build()
 
+            // null = let Android decide (auto, or the chosen device is not connected -> phone)
+            val outDev: AudioDeviceInfo? = try { findOutputDevice(app, getBellOutput(app)) } catch (_: Exception) { null }
+
             fun speakNow() {
                 if (speak.isBlank() || finished) {
                     finish()
@@ -413,6 +466,9 @@ class BridgeAlarmReceiver : BroadcastReceiver() {
                 val player = MediaPlayer()
                 try {
                     player.setAudioAttributes(attrs)
+                    if (outDev != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        try { player.setPreferredDevice(outDev) } catch (_: Exception) {}
+                    }
                     player.setDataSource(f.absolutePath)
                     player.setVolume(volume, volume)
                     player.setOnCompletionListener { mp ->
