@@ -1149,6 +1149,23 @@ await WtaDirectory.write('exports/image.png', pngBytes);
         false
     }
 
+    /** Battery: ask to exempt the app from optimisation (falls back to the system list). */
+    @JavascriptInterface
+    fun askBatteryExemption(): Boolean = try {
+        val i = if (context.checkSelfPermission("android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS") ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:" + context.packageName))
+        } else {
+            Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+        }
+        i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        context.startActivity(i)
+        true
+    } catch (e: Exception) {
+        false
+    }
+
     /** Runtime permissions the caller-ID needs (phone state, call log read+write, contacts, notifications). */
     @JavascriptInterface
     fun askCallerIdPerm(): Boolean {
