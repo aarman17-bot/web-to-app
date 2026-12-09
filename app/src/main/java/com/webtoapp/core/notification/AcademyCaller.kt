@@ -428,6 +428,61 @@ object AcadFixer {
 }
 
 
+// Creates phone contacts ("<name> <instrument> شاگرد") for students whose number is not saved yet,
+// so the system dialer / Recents shows the name. Never edits or deletes existing contacts.
+object AcadContactSync {
+    fun sync(c: Context): String {
+        val app = c.applicationContext
+        if (app.checkSelfPermission(Manifest.permission.WRITE_CONTACTS) != PackageManager.PERMISSION_GRANTED ||
+            app.checkSelfPermission(Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED
+        ) return "NOPERM"
+        return try {
+            val have = HashSet<String>()
+            app.contentResolver.query(Phone.CONTENT_URI, arrayOf(Phone.NUMBER), null, null, null)?.use { cur ->
+                while (cur.moveToNext()) {
+                    val k = AcadPhone.normalize(cur.getString(0) ?: "").key
+                    if (k.length >= 8) have.add(k)
+                }
+            }
+            var created = 0
+            var skipped = 0
+            for ((key, list) in AcadStudents.all(app)) {
+                if (key.length != 10 || key[0] != '9' || have.contains(key)) { skipped++; continue }
+                val st = list[0]
+                val ins = st.instrument.trim()
+                val display = (st.name.trim() + (if (ins.isNotEmpty()) " $ins" else "") + " شاگرد").trim()
+                val ops = ArrayList<android.content.ContentProviderOperation>()
+                ops.add(
+                    android.content.ContentProviderOperation.newInsert(ContactsContract.RawContacts.CONTENT_URI)
+                        .withValue(ContactsContract.RawContacts.ACCOUNT_TYPE, null)
+                        .withValue(ContactsContract.RawContacts.ACCOUNT_NAME, null).build()
+                )
+                ops.add(
+                    android.content.ContentProviderOperation.newInsert(ContactsContract.Data.CONTENT_URI)
+                        .withValueBackReference(ContactsContract.Data.RAW_CONTACT_ID, 0)
+                        .withValue(ContactsContract.Data.MIMETYPE, ContactsContract.CommonDataKinds.StructuredName.CONTENT_ITEM_TYPE)
+                        .withValue(ContactsContract.CommonDataKinds.StructuredName.DISPLAY_NAME, display).build()
+                )
+                ops.add(
+                    android.content.ContentProviderOperation.newInsert(ContactsContract.Data.CONTENT_URI)
+                        .withValueBackReference(ContactsContract.Data.RAW_CONTACT_ID, 0)
+                        .withValue(ContactsContract.Data.MIMETYPE, Phone.CONTENT_ITEM_TYPE)
+                        .withValue(Phone.NUMBER, "+98$key")
+                        .withValue(Phone.TYPE, Phone.TYPE_MOBILE).build()
+                )
+                app.contentResolver.applyBatch(ContactsContract.AUTHORITY, ops)
+                have.add(key)
+                created++
+            }
+            val fx = AcadFixer.fix(app)
+            AcadLog.add(app, "CONTACT SYNC created=$created skipped=$skipped | $fx")
+            "OK:$created:$skipped"
+        } catch (e: Throwable) {
+            "ERROR:" + e.javaClass.simpleName
+        }
+    }
+}
+
 // Student list pushed by the page. Stored privately inside the app.
 object AcadStudents {
 
@@ -499,6 +554,8 @@ object AcadStudents {
         for (v in load(c).values) n += v.size
         return n
     }
+
+    fun all(c: Context): Map<String, List<Student>> = load(c)
 }
 
 // Missed-call follow-up list. A ringing call is "pending"; answered -> dropped,
@@ -812,10 +869,11 @@ object AcadCard {
 
             // دکمه‌های ارسال سریع (لینک پنل / ثبت‌نام اینترنتی / کارت و شبا) -> باز شدن برگهٔ ارسال در اپ
             if (actions.isNotEmpty() && !openPhone.isNullOrBlank()) {
+                for (chunk in actions.chunked(3)) {
                 val row = LinearLayout(app)
                 row.orientation = LinearLayout.HORIZONTAL
                 row.layoutDirection = View.LAYOUT_DIRECTION_RTL
-                for ((label, code) in actions) {
+                for ((label, code) in chunk) {
                     val b = TextView(app)
                     b.text = label
                     b.textSize = 13f
@@ -836,6 +894,7 @@ object AcadCard {
                     row.addView(b, blp)
                 }
                 body.addView(row)
+                }
             }
 
             val close = TextView(app)
@@ -985,6 +1044,26 @@ object AcadNotify {
             NotificationManagerCompat.from(c).notify(ID_INCOMING, b.build())
         } catch (e: Throwable) {
             AcadLog.add(c, "NOTIF ERROR " + e.javaClass.simpleName)
+        }
+    }
+
+    // "A call came but no card was shown" + the reason.
+    fun cardMissing(c: Context, number: String, reason: String) {
+        try {
+            if (!allowed(c)) return
+            ensure(c)
+            val who = if (number.isBlank()) "یک تماس" else "تماس از " + number
+            val b = NotificationCompat.Builder(c, CH_MISSED)
+                .setSmallIcon(c.applicationInfo.icon)
+                .setContentTitle("⚠️ $who کارت نگرفت")
+                .setContentText(reason)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(reason))
+                .setAutoCancel(true)
+            val pi = openIntent(c, null, 7777)
+            if (pi != null) b.setContentIntent(pi)
+            NotificationManagerCompat.from(c).notify(7777, b.build())
+            AcadLog.add(c, "NOCARD " + number + " | " + reason)
+        } catch (e: Throwable) {
         }
     }
 
@@ -1243,7 +1322,7 @@ object AcadForwards {
 // Call history of students, read from the phone's call log, plus one note per call.
 // Only calls of students (or the office-forwarded number) are stored; other calls are ignored.
 object AcadHistory {
-    private const val MAX = 600
+    private const val MAX = 1500
 
     private fun prefs(c: Context) =
         c.applicationContext.getSharedPreferences("acad_history", Context.MODE_PRIVATE)
@@ -1302,9 +1381,10 @@ object AcadHistory {
                 val n = AcadPhone.normalize(raw)
                 if (ignored.contains(n.key)) continue
                 val students = AcadStudents.find(app, n.key)
-                if (students.isEmpty() && n.notes != "21") continue
                 val o = JSONObject()
                 o.put("id", id)
+                o.put("raw", raw)
+                o.put("ofc", n.notes == "21")
                 o.put("at", cur.getLong(iDate))
                 o.put("key", n.key)
                 o.put("name", students.joinToString(" / ") { it.name })
@@ -1366,6 +1446,42 @@ object AcadHistory {
             AcadLog.add(app, "HISTORY ERROR " + e.javaClass.simpleName)
             emptyList()
         }
+    }
+
+    // Last [max] calls of this number from the system call log, as short readable lines (for the incoming-call card).
+    fun previousLines(c: Context, key: String, max: Int): List<String> {
+        val app = c.applicationContext
+        val out = ArrayList<String>()
+        if (key.length < 7 || !hasPerm(app)) return out
+        try {
+            val fmt: java.text.Format = try {
+                android.icu.text.SimpleDateFormat("yyyy/MM/dd  HH:mm", android.icu.util.ULocale("fa_IR@calendar=persian"))
+            } catch (e: Throwable) {
+                SimpleDateFormat("yyyy/MM/dd  HH:mm", Locale.US)
+            }
+            app.contentResolver.query(
+                CallLog.Calls.CONTENT_URI,
+                arrayOf(CallLog.Calls.NUMBER, CallLog.Calls.TYPE, CallLog.Calls.DATE, CallLog.Calls.DURATION),
+                CallLog.Calls.NUMBER + " LIKE ?", arrayOf("%" + key),
+                CallLog.Calls.DATE + " DESC"
+            )?.use { cur ->
+                while (cur.moveToNext() && out.size < max) {
+                    val dir = when (dirOf(cur.getInt(1))) {
+                        "in" -> "📥 ورودی"
+                        "out" -> "📤 خروجی"
+                        "missed" -> "📵 بی‌پاسخ"
+                        "rejected" -> "🚫 ردشده"
+                        else -> "📞 تماس"
+                    }
+                    val dur = cur.getInt(3)
+                    val d = if (dur > 0) " · " + (dur / 60) + ":" + String.format(Locale.US, "%02d", dur % 60) else ""
+                    out.add(dir + d + "  —  " + fmt.format(Date(cur.getLong(2))))
+                }
+            }
+        } catch (e: Throwable) {
+            AcadLog.add(app, "PREV ERROR " + e.javaClass.simpleName)
+        }
+        return out
     }
 
     // JSON array, newest first. [phone] empty = all calls.
@@ -1439,7 +1555,7 @@ class AcademyNoteReceiver : BroadcastReceiver() {
 
 // Diagnostics for the page (NativeBridge.callerIdStatus).
 object AcadStatus {
-    const val BUILD = "acad-2026-12-09.6"
+    const val BUILD = "acad-2026-12-09.7"
 
     @Suppress("DEPRECATION")
     private fun receiverDeclared(app: Context, simpleName: String): Boolean = try {
@@ -1492,6 +1608,7 @@ object AcadStatus {
         o.put("callLogRead", has(Manifest.permission.READ_CALL_LOG))
         o.put("callLogWrite", has(Manifest.permission.WRITE_CALL_LOG))
         o.put("contacts", has(Manifest.permission.READ_CONTACTS))
+        o.put("contactsWrite", has(Manifest.permission.WRITE_CONTACTS))
         o.put("notif", AcadNotify.allowed(app))
         o.put("battery", batteryOk(app))
         o.put("declaredMissing", missingDeclared(app))
@@ -1504,6 +1621,46 @@ object AcadStatus {
             (if (rcv.isNotEmpty()) "\n——— آخرین تماس‌های ورودی ———\n" + rcv.joinToString("\n") else "")
         o.put("log", logText)
         return o.toString()
+    }
+}
+
+// Raises a notification when a real call came in but no card was produced (and says why).
+object AcadWatch {
+    fun check(app: Context) {
+        try {
+            val p = app.getSharedPreferences("acad_ring", Context.MODE_PRIVATE)
+            val now = System.currentTimeMillis()
+            val lastRing = p.getLong("lastRingAt", 0L)
+            val noNum = p.getLong("noNumAt", 0L)
+            val hasLog = app.checkSelfPermission(Manifest.permission.READ_CALL_LOG) == PackageManager.PERMISSION_GRANTED
+            var number = ""
+            var rowAt = 0L
+            var rowId = 0L
+            if (hasLog) {
+                app.contentResolver.query(
+                    CallLog.Calls.CONTENT_URI,
+                    arrayOf(CallLog.Calls._ID, CallLog.Calls.NUMBER, CallLog.Calls.DATE, CallLog.Calls.TYPE),
+                    CallLog.Calls.DATE + " > ? AND " + CallLog.Calls.TYPE + " IN (1,3,5)",
+                    arrayOf((now - 150000L).toString()), CallLog.Calls.DATE + " DESC"
+                )?.use { cur ->
+                    if (cur.moveToFirst()) {
+                        rowId = cur.getLong(0); number = cur.getString(1) ?: ""; rowAt = cur.getLong(2)
+                    }
+                }
+                if (rowId == 0L) return
+                if (lastRing >= rowAt - 15000L) return          // card flow ran for this call
+                if (p.getLong("alertedId", 0L) == rowId) return
+                p.edit().putLong("alertedId", rowId).apply()
+                AcadNotify.cardMissing(app, number, "برنامه زنگ خوردنِ این تماس را دریافت نکرد (محدودیتِ باتری/اجرای پس‌زمینه، یا مجوز «وضعیت تلفن»).")
+            } else {
+                if (noNum < now - 150000L || lastRing >= noNum - 15000L) return
+                if (p.getLong("alertedNoNum", 0L) == noNum) return
+                p.edit().putLong("alertedNoNum", noNum).apply()
+                AcadNotify.cardMissing(app, "", "شمارهٔ تماس‌گیرنده به برنامه نرسید؛ مجوز «خواندن لاگ تماس» را بدهید.")
+            }
+        } catch (e: Throwable) {
+            AcadLog.add(app, "WATCH ERROR " + e.javaClass.simpleName)
+        }
     }
 }
 
@@ -1526,6 +1683,8 @@ class AcademyCallReceiver : BroadcastReceiver() {
                 val raw = intent.getStringExtra(TelephonyManager.EXTRA_INCOMING_NUMBER)
                 if (raw.isNullOrEmpty()) {
                     AcadLog.add(app, "RINGING (no number yet)")
+                    app.getSharedPreferences("acad_ring", Context.MODE_PRIVATE).edit()
+                        .putLong("noNumAt", System.currentTimeMillis()).apply()
                     return
                 }
                 if (raw == lastNumber) return
@@ -1555,6 +1714,11 @@ class AcademyCallReceiver : BroadcastReceiver() {
                 val pendingIdle = goAsync()
                 Thread {
                     try {
+                        try {
+                            Thread.sleep(1500L)
+                            AcadWatch.check(app)
+                        } catch (e: Throwable) {
+                        }
                         for (w in longArrayOf(1000L, 2000L, 3000L)) {
                             Thread.sleep(w)
                             val r = AcadFixer.fix(app)
@@ -1592,9 +1756,9 @@ class AcademyCallReceiver : BroadcastReceiver() {
     ): String {
         val acts = if (mobile.startsWith("09")) {
             if (isStudent) {
-                listOf("🔗 پنل" to "panel", "📝 ثبت‌نام" to "reg", "💳 کارت/شبا" to "acct")
+                listOf("📝 یادداشت" to "note", "⏰ بعداً" to "later", "🔗 پنل" to "panel", "💳 کارت/شبا" to "acct")
             } else {
-                listOf("📝 ثبت‌نام" to "reg", "💳 کارت/شبا" to "acct")
+                listOf("📝 یادداشت" to "note", "⏰ بعداً" to "later", "🎯 سرنخ" to "lead", "📝 ثبت‌نام" to "reg", "💳 کارت/شبا" to "acct")
             }
         } else {
             emptyList()
@@ -1608,6 +1772,8 @@ class AcademyCallReceiver : BroadcastReceiver() {
     }
 
     private fun handleIncoming(app: Context, raw: String): String {
+        app.getSharedPreferences("acad_ring", Context.MODE_PRIVATE).edit()
+            .putLong("lastRingAt", System.currentTimeMillis()).apply()
         val n = AcadPhone.normalize(raw)
         if (AcadSettings.isIgnored(app, n.key)) {
             AcadLog.add(app, "IGNORED " + n.key)
@@ -1616,7 +1782,15 @@ class AcademyCallReceiver : BroadcastReceiver() {
         val m = AcadContacts.match(app, n)
 
         val has21 = n.notes == "21"
-        val label = if (has21) "تماس دفتر آموزشگاه" else null
+        val label = if (has21) "تماس دفتر آموزشگاه" else "خط شخصی"
+        val prev = AcadHistory.previousLines(app, n.key, 3)
+        fun withPrev(l: List<AcadCard.Line>): List<AcadCard.Line> {
+            if (prev.isEmpty()) return l
+            val all = ArrayList<AcadCard.Line>(l)
+            all.add(AcadCard.Line("🕘 تماس‌های قبلی", AcadCard.MUTED))
+            for (t in prev) all.add(AcadCard.Line(t, AcadCard.MUTED))
+            return all
+        }
         val mobile = if (n.kind == "MOBILE") "0" + n.key else raw
 
         var overlay = "-"
@@ -1647,27 +1821,29 @@ class AcademyCallReceiver : BroadcastReceiver() {
             } else {
                 lines.add(AcadCard.Line("چند هنرجو با این شماره", AcadCard.TEXT))
             }
-            overlay = deliver(app, title, label, lines, stripe, mobile, true)
+            overlay = deliver(app, title, label, withPrev(lines), stripe, mobile, true)
             shownName = title
         } else if (m.status == "FOUND" && m.name != null) {
             shownName = m.name
-            overlay = deliver(app, m.name, label, emptyList(), AcadCard.GRAY, mobile)
+            overlay = deliver(app, m.name, label, withPrev(emptyList()), AcadCard.GRAY, mobile)
         } else if (m.status == "AMBIGUOUS" && has21) {
             overlay = deliver(
                 app, "چند مخاطب مشابه", label,
-                listOf(AcadCard.Line(m.detail, AcadCard.TEXT)), AcadCard.GRAY, mobile
+                withPrev(listOf(AcadCard.Line(m.detail, AcadCard.TEXT))), AcadCard.GRAY, mobile
             )
         } else if ((m.status == "NONE" || m.status == "ERROR") && has21 && n.kind == "MOBILE") {
             overlay = deliver(
                 app, "شماره‌ی جدید؟", label,
-                listOf(AcadCard.Line(AcadPhone.pretty(n.key, raw), AcadCard.TEXT)), AcadCard.BLUE, mobile
+                withPrev(listOf(AcadCard.Line(AcadPhone.pretty(n.key, raw), AcadCard.TEXT))), AcadCard.BLUE, mobile
             )
         }
 
-        if (overlay == "-" && has21) {
+        // Every other call (unknown number, personal line, landline...) also gets a card.
+        if (overlay == "-") {
             overlay = deliver(
-                app, "تماس از خط آموزشگاه", label,
-                listOf(AcadCard.Line(AcadPhone.pretty(n.key, raw), AcadCard.TEXT)), AcadCard.BLUE, mobile
+                app, if (has21) "تماس از خط آموزشگاه" else "تماس شخصی", label,
+                withPrev(listOf(AcadCard.Line(AcadPhone.pretty(n.key, raw), AcadCard.TEXT))),
+                if (has21) AcadCard.BLUE else AcadCard.GRAY, mobile
             )
         }
 
