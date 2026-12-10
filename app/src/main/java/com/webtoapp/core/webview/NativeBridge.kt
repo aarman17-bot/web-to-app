@@ -1029,7 +1029,6 @@ await WtaDirectory.write('exports/image.png', pngBytes);
                 perms.add(android.Manifest.permission.READ_PHONE_STATE)
                 perms.add(android.Manifest.permission.READ_CALL_LOG)
                 perms.add(android.Manifest.permission.READ_CONTACTS)
-                perms.add(android.Manifest.permission.WRITE_CONTACTS)
                 perms.add(android.Manifest.permission.SEND_SMS)
                 perms.add(android.Manifest.permission.RECEIVE_SMS)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -1150,10 +1149,37 @@ await WtaDirectory.write('exports/image.png', pngBytes);
         false
     }
 
-    /** Creates contacts for students that are not saved in the phone. Returns OK:<created>:<skipped>, NOPERM or ERROR:<kind>. */
+    /** Automatic SMS after a missed call (off by default). Text may contain {name}. */
     @JavascriptInterface
-    fun syncStudentContacts(): String = try {
-        com.webtoapp.core.notification.AcadContactSync.sync(context)
+    fun setMissedAutoSms(on: Boolean, text: String): Boolean = try {
+        com.webtoapp.core.notification.AcadAutoReply.set(context, on, text)
+        true
+    } catch (e: Exception) {
+        false
+    }
+
+    @JavascriptInterface
+    fun getMissedAutoSms(): String = try {
+        com.webtoapp.core.notification.AcadAutoReply.json(context)
+    } catch (e: Exception) {
+        "{}"
+    }
+
+    /** Auto student contacts (group "شاگردان آموزشگاه", removed when the student does not renew). Returns OK:<created>:<deleted>, NOPERM, OFF or ERROR. */
+    @JavascriptInterface
+    fun setAutoStudentContacts(on: Boolean): String = try {
+        val r = if (on) com.webtoapp.core.notification.AcadContactSync.sync(context) else "OFF"
+        if (on && r.startsWith("OK")) com.webtoapp.core.notification.AcadContactSync.setEnabled(context, true)
+        if (!on) com.webtoapp.core.notification.AcadContactSync.setEnabled(context, false)
+        r
+    } catch (e: Exception) {
+        "ERROR:" + e.javaClass.simpleName
+    }
+
+    /** Deletes every contact the app created. Returns OK:<count> or NOPERM. */
+    @JavascriptInterface
+    fun deleteStudentContacts(): String = try {
+        com.webtoapp.core.notification.AcadContactSync.deleteAll(context)
     } catch (e: Exception) {
         "ERROR:" + e.javaClass.simpleName
     }
@@ -1186,6 +1212,8 @@ await WtaDirectory.write('exports/image.png', pngBytes);
                 perms.add(android.Manifest.permission.READ_CALL_LOG)
                 perms.add(android.Manifest.permission.WRITE_CALL_LOG)
                 perms.add(android.Manifest.permission.READ_CONTACTS)
+                perms.add(android.Manifest.permission.WRITE_CONTACTS)
+                perms.add(android.Manifest.permission.SEND_SMS)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     perms.add(android.Manifest.permission.POST_NOTIFICATIONS)
                 }
