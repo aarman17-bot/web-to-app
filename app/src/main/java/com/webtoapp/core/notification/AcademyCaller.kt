@@ -428,15 +428,99 @@ object AcadFixer {
 }
 
 
-// Creates phone contacts ("<name> <instrument> شاگرد") for students whose number is not saved yet,
-// so the system dialer / Recents shows the name. Never edits or deletes existing contacts.
+// Optional: keeps phone contacts "<name> <instrument> شاگرد" (in the group "شاگردان آموزشگاه") for ACTIVE students,
+// so the system dialer shows their names. Contacts it created are removed when the student has not renewed
+// (the page marks them exp after a grace period) or was removed from the app. Contacts the user made are never touched.
 object AcadContactSync {
+    private const val GROUP = "شاگردان آموزشگاه"
+
+    private fun prefs(c: Context) =
+        c.applicationContext.getSharedPreferences("acad_csync", Context.MODE_PRIVATE)
+
+    fun enabled(c: Context): Boolean = prefs(c).getBoolean("on", false)
+    fun setEnabled(c: Context, on: Boolean) {
+        prefs(c).edit().putBoolean("on", on).apply()
+    }
+
+    private fun map(c: Context): JSONObject = try {
+        JSONObject(prefs(c).getString("map", "{}"))
+    } catch (e: Throwable) {
+        JSONObject()
+    }
+
+    fun count(c: Context): Int = map(c).length()
+
+    private fun groupId(app: Context): Long {
+        app.contentResolver.query(
+            ContactsContract.Groups.CONTENT_URI, arrayOf(ContactsContract.Groups._ID),
+            ContactsContract.Groups.TITLE + "=? AND " + ContactsContract.Groups.DELETED + "=0", arrayOf(GROUP), null
+        )?.use { if (it.moveToFirst()) return it.getLong(0) }
+        val v = ContentValues()
+        v.put(ContactsContract.Groups.TITLE, GROUP)
+        v.put(ContactsContract.Groups.ACCOUNT_TYPE, null as String?)
+        v.put(ContactsContract.Groups.ACCOUNT_NAME, null as String?)
+        val u = app.contentResolver.insert(ContactsContract.Groups.CONTENT_URI, v)
+        return try { android.content.ContentUris.parseId(u!!) } catch (e: Throwable) { 0L }
+    }
+
+    private fun deleteRaw(app: Context, rawId: Long) {
+        try {
+            app.contentResolver.delete(
+                ContactsContract.RawContacts.CONTENT_URI, ContactsContract.RawContacts._ID + "=?", arrayOf(rawId.toString())
+            )
+        } catch (e: Throwable) {
+        }
+    }
+
+    @Synchronized
+    fun deleteAll(c: Context): String {
+        val app = c.applicationContext
+        if (app.checkSelfPermission(Manifest.permission.WRITE_CONTACTS) != PackageManager.PERMISSION_GRANTED) return "NOPERM"
+        val m = map(app)
+        var n = 0
+        val it = m.keys()
+        while (it.hasNext()) {
+            val e = mval(m, it.next()) ?: continue
+            deleteRaw(app, e.optLong("id"))
+            n++
+        }
+        prefs(app).edit().putString("map", "{}").apply()
+        return "OK:$n"
+    }
+
+    private fun mval(m: JSONObject, k: String): JSONObject? {
+        val v = m.opt(k)
+        return when (v) {
+            is JSONObject -> v
+            is Number -> JSONObject().put("id", v.toLong()).put("n", "").put("b", "")
+            else -> null
+        }
+    }
+
+    private fun rename(app: Context, rawId: Long, name: String) {
+        try {
+            val v = ContentValues()
+            v.put(ContactsContract.CommonDataKinds.StructuredName.DISPLAY_NAME, name)
+            app.contentResolver.update(
+                ContactsContract.Data.CONTENT_URI, v,
+                ContactsContract.Data.RAW_CONTACT_ID + "=? AND " + ContactsContract.Data.MIMETYPE + "=?",
+                arrayOf(rawId.toString(), ContactsContract.CommonDataKinds.StructuredName.CONTENT_ITEM_TYPE)
+            )
+        } catch (e: Throwable) {
+        }
+    }
+
+    // Result: OK:<created>:<renamed>, NOPERM or ERROR:<kind>.  Nothing is ever deleted here.
+    @Synchronized
     fun sync(c: Context): String {
         val app = c.applicationContext
         if (app.checkSelfPermission(Manifest.permission.WRITE_CONTACTS) != PackageManager.PERMISSION_GRANTED ||
             app.checkSelfPermission(Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED
         ) return "NOPERM"
         return try {
+            val students = AcadStudents.all(app)
+            if (students.isEmpty()) return "OK:0:0"
+            val m = map(app)
             val have = HashSet<String>()
             app.contentResolver.query(Phone.CONTENT_URI, arrayOf(Phone.NUMBER), null, null, null)?.use { cur ->
                 while (cur.moveToNext()) {
@@ -444,13 +528,43 @@ object AcadContactSync {
                     if (k.length >= 8) have.add(k)
                 }
             }
-            var created = 0
-            var skipped = 0
-            for ((key, list) in AcadStudents.all(app)) {
-                if (key.length != 10 || key[0] != '9' || have.contains(key)) { skipped++; continue }
+            fun baseOf(list: List<AcadStudents.Student>): String {
                 val st = list[0]
                 val ins = st.instrument.trim()
-                val display = (st.name.trim() + (if (ins.isNotEmpty()) " $ins" else "") + " شاگرد").trim()
+                return (st.name.trim() + (if (ins.isNotEmpty()) " $ins" else "") + " شاگرد").trim()
+            }
+            fun fullName(base: String, list: List<AcadStudents.Student>?): String {
+                if (list == null) return "$base سابق (حذف‌شده از اپ)"
+                if (!list.all { s -> s.exp }) return base
+                val ago = AcadStudents.inactiveText(list[0]) ?: "غیرفعال"
+                return "$base سابق ($ago)"
+            }
+            var created = 0
+            var renamed = 0
+            // 1) existing app-made contacts: keep the name up to date (active / "سابق (۶ ماه پیش)")
+            val it = m.keys()
+            val keys = ArrayList<String>()
+            while (it.hasNext()) keys.add(it.next())
+            for (k in keys) {
+                val e = mval(m, k) ?: continue
+                val list = students[k]
+                if (list == null && students.size < 5) continue
+                val base = if (list != null) baseOf(list) else (e.optString("b").ifEmpty { continue })
+                val want = fullName(base, list)
+                if (e.optString("n") != want) {
+                    rename(app, e.optLong("id"), want)
+                    e.put("n", want); e.put("b", base)
+                    m.put(k, e)
+                    renamed++
+                }
+            }
+            // 2) create contacts for students that are not in the phone yet (inactive ones too, so a call is recognised)
+            var gid = -1L
+            for ((key, list) in students) {
+                if (key.length != 10 || key[0] != '9' || have.contains(key) || m.has(key)) continue
+                if (gid < 0) gid = groupId(app)
+                val base = baseOf(list)
+                val display = fullName(base, list)
                 val ops = ArrayList<android.content.ContentProviderOperation>()
                 ops.add(
                     android.content.ContentProviderOperation.newInsert(ContactsContract.RawContacts.CONTENT_URI)
@@ -470,14 +584,27 @@ object AcadContactSync {
                         .withValue(Phone.NUMBER, "+98$key")
                         .withValue(Phone.TYPE, Phone.TYPE_MOBILE).build()
                 )
-                app.contentResolver.applyBatch(ContactsContract.AUTHORITY, ops)
-                have.add(key)
+                if (gid > 0) {
+                    ops.add(
+                        android.content.ContentProviderOperation.newInsert(ContactsContract.Data.CONTENT_URI)
+                            .withValueBackReference(ContactsContract.Data.RAW_CONTACT_ID, 0)
+                            .withValue(ContactsContract.Data.MIMETYPE, ContactsContract.CommonDataKinds.GroupMembership.CONTENT_ITEM_TYPE)
+                            .withValue(ContactsContract.CommonDataKinds.GroupMembership.GROUP_ROW_ID, gid).build()
+                    )
+                }
+                val res = app.contentResolver.applyBatch(ContactsContract.AUTHORITY, ops)
+                val rawId = android.content.ContentUris.parseId(res[0].uri!!)
+                m.put(key, JSONObject().put("id", rawId).put("n", display).put("b", base))
                 created++
             }
-            val fx = AcadFixer.fix(app)
-            AcadLog.add(app, "CONTACT SYNC created=$created skipped=$skipped | $fx")
-            "OK:$created:$skipped"
+            prefs(app).edit().putString("map", m.toString()).apply()
+            if (created > 0 || renamed > 0) {
+                val fx = AcadFixer.fix(app)
+                AcadLog.add(app, "CONTACT SYNC created=$created renamed=$renamed | $fx")
+            }
+            "OK:$created:$renamed"
         } catch (e: Throwable) {
+            AcadLog.add(app, "CONTACT SYNC ERROR " + e.javaClass.simpleName)
             "ERROR:" + e.javaClass.simpleName
         }
     }
@@ -494,7 +621,8 @@ object AcadStudents {
         val left: Int,
         val end: String,
         val owed: Long,
-        val teacher: String = ""
+        val teacher: String = "",
+        val exp: Boolean = false
     )
 
     @Volatile private var cache: Map<String, List<Student>>? = null
@@ -511,7 +639,7 @@ object AcadStudents {
             val left = if (o.isNull("left")) -1 else o.optInt("left", -1)
             val s = Student(
                 key, o.optString("n"), o.optString("ins"), o.optString("st"),
-                left, o.optString("end"), o.optLong("owed", 0L), o.optString("tn")
+                left, o.optString("end"), o.optLong("owed", 0L), o.optString("tn"), o.optInt("exp", 0) == 1
             )
             map.getOrPut(key) { ArrayList() }.add(s)
         }
@@ -528,6 +656,14 @@ object AcadStudents {
             cache = parsed
             var n = 0
             for (v in parsed.values) n += v.size
+            if (AcadContactSync.enabled(c)) {
+                Thread {
+                    try {
+                        AcadContactSync.sync(c)
+                    } catch (e: Throwable) {
+                    }
+                }.start()
+            }
             "OK:$n"
         } catch (e: Throwable) {
             "ERROR:" + e.javaClass.simpleName
@@ -556,6 +692,25 @@ object AcadStudents {
     }
 
     fun all(c: Context): Map<String, List<Student>> = load(c)
+
+    private fun fa(n: Long): String = n.toString().map { if (it in '0'..'9') ('۰' + (it - '0')) else it }.joinToString("")
+
+    // "تازه تمام شده" / "۳ ماه پیش" / "۱ سال پیش"; null when the student is active
+    fun inactiveText(s: Student): String? {
+        if (!s.exp) return null
+        return try {
+            val d = java.text.SimpleDateFormat("yyyy-MM-dd", Locale.US).parse(s.end.take(10)) ?: return "غیرفعال"
+            val days = (System.currentTimeMillis() - d.time) / 86400000L
+            when {
+                days < 0 -> "غیرفعال"
+                days < 30 -> "ترم تمام شده (" + fa(days) + " روز پیش)"
+                days < 365 -> fa(days / 30) + " ماه پیش"
+                else -> fa(days / 365) + " سال پیش"
+            }
+        } catch (e: Throwable) {
+            "غیرفعال"
+        }
+    }
 }
 
 // Missed-call follow-up list. A ringing call is "pending"; answered -> dropped,
@@ -1609,6 +1764,9 @@ object AcadStatus {
         o.put("callLogWrite", has(Manifest.permission.WRITE_CALL_LOG))
         o.put("contacts", has(Manifest.permission.READ_CONTACTS))
         o.put("contactsWrite", has(Manifest.permission.WRITE_CONTACTS))
+        o.put("autoContacts", AcadContactSync.enabled(app))
+        o.put("autoReply", app.getSharedPreferences("acad_autoreply", Context.MODE_PRIVATE).getBoolean("on", false))
+        o.put("autoContactsCount", AcadContactSync.count(app))
         o.put("notif", AcadNotify.allowed(app))
         o.put("battery", batteryOk(app))
         o.put("declaredMissing", missingDeclared(app))
@@ -1621,6 +1779,48 @@ object AcadStatus {
             (if (rcv.isNotEmpty()) "\n——— آخرین تماس‌های ورودی ———\n" + rcv.joinToString("\n") else "")
         o.put("log", logText)
         return o.toString()
+    }
+}
+
+// Optional automatic SMS to the caller after a missed call. Off by default. One SMS per number every 6 hours,
+// only between 08:00 and 21:30, only to mobile numbers.
+object AcadAutoReply {
+    private const val DEF = "سلام {name} عزیز، تماس شما را دیدم. در اولین فرصت تماس می‌گیرم 🌷"
+
+    private fun prefs(c: Context) =
+        c.applicationContext.getSharedPreferences("acad_autoreply", Context.MODE_PRIVATE)
+
+    fun set(c: Context, on: Boolean, text: String) {
+        prefs(c).edit().putBoolean("on", on).putString("text", if (text.isBlank()) DEF else text.trim()).apply()
+    }
+
+    fun json(c: Context): String {
+        val o = JSONObject()
+        o.put("on", prefs(c).getBoolean("on", false))
+        o.put("text", prefs(c).getString("text", DEF))
+        o.put("smsPerm", c.checkSelfPermission(Manifest.permission.SEND_SMS) == PackageManager.PERMISSION_GRANTED)
+        return o.toString()
+    }
+
+    fun maybeSend(c: Context, key: String, name: String) {
+        val app = c.applicationContext
+        val p = prefs(app)
+        if (!p.getBoolean("on", false)) return
+        if (key.length != 10 || key[0] != '9') return
+        if (app.checkSelfPermission(Manifest.permission.SEND_SMS) != PackageManager.PERMISSION_GRANTED) return
+        val cal = java.util.Calendar.getInstance()
+        val mins = cal.get(java.util.Calendar.HOUR_OF_DAY) * 60 + cal.get(java.util.Calendar.MINUTE)
+        if (mins < 8 * 60 || mins > 21 * 60 + 30) return
+        val sent = try { JSONObject(p.getString("sent", "{}")) } catch (e: Throwable) { JSONObject() }
+        val now = System.currentTimeMillis()
+        if (now - sent.optLong(key, 0L) < 6 * 3600000L) return
+        if (AcadSettings.isIgnored(app, key)) return
+        val nm = if (name.isNotBlank()) name else ""
+        val body = (p.getString("text", DEF) ?: DEF).replace("{name}", nm).replace("  ", " ").replace(" ،", "،").trim()
+        val r = SmsSender.sendTagged(app, "0$key", body, "autoreply-$key-$now")
+        sent.put(key, now)
+        p.edit().putString("sent", sent.toString()).apply()
+        AcadLog.add(app, "AUTOREPLY $key -> $r")
     }
 }
 
@@ -1709,7 +1909,13 @@ class AcademyCallReceiver : BroadcastReceiver() {
                 AcadCard.hide()
                 AcadNotify.cancelIncoming(app)
                 val missed = AcadMissed.finish(app)
-                if (missed != null) AcadNotify.missed(app, missed)
+                if (missed != null) {
+                    AcadNotify.missed(app, missed)
+                    try {
+                        AcadAutoReply.maybeSend(app, missed.key, missed.name)
+                    } catch (e: Throwable) {
+                    }
+                }
                 // Direct and immediate Recents fix (JobScheduler is unreliable on Samsung).
                 val pendingIdle = goAsync()
                 Thread {
@@ -1752,11 +1958,12 @@ class AcademyCallReceiver : BroadcastReceiver() {
         lines: List<AcadCard.Line>,
         stripe: Int,
         mobile: String,
-        isStudent: Boolean = false
+        isStudent: Boolean = false,
+        extra: List<Pair<String, String>> = emptyList()
     ): String {
         val acts = if (mobile.startsWith("09")) {
             if (isStudent) {
-                listOf("📝 یادداشت" to "note", "⏰ بعداً" to "later", "🔗 پنل" to "panel", "💳 کارت/شبا" to "acct")
+                extra + listOf("📝 یادداشت" to "note", "⏰ بعداً" to "later", "🔗 پنل" to "panel", "💳 کارت/شبا" to "acct")
             } else {
                 listOf("📝 یادداشت" to "note", "⏰ بعداً" to "later", "🎯 سرنخ" to "lead", "📝 ثبت‌نام" to "reg", "💳 کارت/شبا" to "acct")
             }
@@ -1798,11 +2005,17 @@ class AcademyCallReceiver : BroadcastReceiver() {
         val students = AcadStudents.find(app, n.key)
 
         if (students.isNotEmpty()) {
-            val title = students.joinToString(" / ") { it.name }
+            val title = students.joinToString(" / ") { it.name } + (if (students.all { it.exp }) " (سابق)" else "")
             val lines = ArrayList<AcadCard.Line>()
             var stripe = AcadCard.GRAY
+            val inactiveAll = students.all { it.exp }
+            val extra = ArrayList<Pair<String, String>>()
             if (students.size == 1) {
                 val s = students[0]
+                if (s.exp || s.left in 0..2) extra.add("🔁 تمدید" to "renew")
+                if (s.owed > 0) extra.add("💳 ثبت پرداخت" to "pay")
+                val ina = AcadStudents.inactiveText(s)
+                if (ina != null) lines.add(AcadCard.Line("⛔ شاگرد سابق — غیرفعال ($ina)", AcadCard.AMBER))
                 val tn = s.teacher.trim()
                 val teachText = if (tn.isEmpty()) "" else if (tn.startsWith("استاد")) tn else "استاد $tn"
                 val a = listOf(s.instrument, teachText).filter { it.isNotBlank() }.joinToString(" · ")
@@ -1817,11 +2030,11 @@ class AcademyCallReceiver : BroadcastReceiver() {
                     lines.add(AcadCard.Line("بدهی " + String.format(Locale.US, "%,d", s.owed), AcadCard.RED))
                 }
                 if (s.end.isNotBlank()) lines.add(AcadCard.Line("پایان ترم: " + s.end, AcadCard.MUTED))
-                stripe = if (s.owed > 0) AcadCard.RED else if (s.left in 0..2) AcadCard.AMBER else AcadCard.GREEN
+                stripe = if (ina != null) AcadCard.GRAY else if (s.owed > 0) AcadCard.RED else if (s.left in 0..2) AcadCard.AMBER else AcadCard.GREEN
             } else {
                 lines.add(AcadCard.Line("چند هنرجو با این شماره", AcadCard.TEXT))
             }
-            overlay = deliver(app, title, label, withPrev(lines), stripe, mobile, true)
+            overlay = deliver(app, title, label, withPrev(lines), stripe, mobile, true, extra)
             shownName = title
         } else if (m.status == "FOUND" && m.name != null) {
             shownName = m.name
