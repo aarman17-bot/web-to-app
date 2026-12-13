@@ -216,6 +216,10 @@ object AcadFixer {
     @Volatile var lastNeed = 0
     @Volatile var lastUpdated = 0
 
+    private const val TAG_OFFICE = "\uD83C\uDFEB"
+    private const val TAG_PERSONAL = "\uD83D\uDC64"
+    private const val MAX_IDS = 800
+
     private class Row(
         val id: Long,
         val name: String,
@@ -277,6 +281,18 @@ object AcadFixer {
             // همه‌ی ستون‌ها را می‌خوانیم و ستون‌های اضافه را با نام پیدا می‌کنیم
             val lc = app.contentResolver.query(CallLog.Calls.CONTENT_URI, null, args, null)
 
+            val sp = app.getSharedPreferences("acad_settings", Context.MODE_PRIVATE)
+            val tagsOn = sp.getBoolean("recents_tags", true)
+            if (!sp.contains("recents_tags_since")) {
+                sp.edit().putLong("recents_tags_since", System.currentTimeMillis()).apply()
+            }
+            val tagsSince = sp.getLong("recents_tags_since", System.currentTimeMillis())
+            val idsPrefs = app.getSharedPreferences("acad_recents_office", Context.MODE_PRIVATE)
+            val officeIds = LinkedHashSet<String>(
+                (idsPrefs.getString("ids", "") ?: "").split(",").filter { it.isNotBlank() }
+            )
+            var idsChanged = false
+
             val rows = ArrayList<Row>()
             var checked = 0
             var matched = 0
@@ -291,25 +307,47 @@ object AcadFixer {
                 val iLu = c.getColumnIndex("lookup_uri")
                 val iTy = c.getColumnIndex("numbertype")
                 val iFn = c.getColumnIndex("formatted_number")
+                val iDate = c.getColumnIndex(CallLog.Calls.DATE)
                 while (c.moveToNext() && checked < maxRows) {
                     checked++
                     val num = c.getString(iNum) ?: continue
                     val norm = AcadPhone.normalize(num)
                     val key = norm.key
                     val m = index[key]
-                    val name: String
+                    var baseName: String? = null
                     if (m != null) {
-                        // اگر چند مخاطب هستند ولی همه اسم یکسان دارند، یکی حساب می‌شوند
+                        // چند مخاطب با اسم یکسان یکی حساب می‌شوند
                         val names = m.values.toSet()
                         if (names.size != 1) continue
-                        name = names.first()
+                        baseName = names.first()
                     } else {
-                        // هنرجویی که در مخاطبین گوشی ذخیره نیست: اسم از فهرست هنرجوهای برنامه
                         val sn = AcadStudents.find(app, key).map { it.name }.toSet()
-                        if (sn.size != 1) continue
-                        name = sn.first()
-                        studOnly++
+                        if (sn.size > 1) continue
+                        if (sn.size == 1) {
+                            baseName = sn.first()
+                            studOnly++
+                        }
                     }
+                    val rowId = c.getLong(iId)
+                    val rowDate = if (iDate >= 0) c.getLong(iDate) else 0L
+                    val curName0 = c.getString(iName) ?: ""
+                    // تماس دفتر: اول 21 + موبایل؛ بعد از تبدیل شماره این نشانه گم می‌شود، پس شناسه‌ی ردیف هم نگه داشته می‌شود
+                    val isOffice = norm.notes == "21" || curName0.startsWith(TAG_OFFICE) ||
+                        officeIds.contains(rowId.toString())
+                    if (isOffice && !officeIds.contains(rowId.toString())) {
+                        officeIds.add(rowId.toString())
+                        idsChanged = true
+                    }
+                    if (baseName == null && key.length < 5) continue
+                    val shown = baseName ?: ("ناشناس " + AcadPhone.pretty(key, num))
+                    val tagged: String? = when {
+                        !tagsOn -> baseName
+                        isOffice -> TAG_OFFICE + " " + shown
+                        rowDate >= tagsSince -> TAG_PERSONAL + " " + shown
+                        else -> baseName
+                    }
+                    if (tagged == null) continue
+                    val name: String = tagged
                     matched++
                     val curNn = if (iNn >= 0) c.getString(iNn) else null
                     val curMn = if (iMn >= 0) c.getString(iMn) else null
@@ -353,6 +391,11 @@ object AcadFixer {
                         )
                     }
                 }
+            }
+
+            if (idsChanged) {
+                while (officeIds.size > MAX_IDS) officeIds.remove(officeIds.first())
+                idsPrefs.edit().putString("ids", officeIds.joinToString(",")).apply()
             }
 
             var updated = 0
@@ -1902,12 +1945,48 @@ class AcademyCallReceiver : BroadcastReceiver() {
             } else if (state == TelephonyManager.EXTRA_STATE_OFFHOOK) {
                 lastNumber = null
                 AcadMissed.answered(app)
+                app.getSharedPreferences("acad_post", Context.MODE_PRIVATE).edit()
+                    .putLong("ans", System.currentTimeMillis()).apply()
                 AcadNotify.cancelIncoming(app)
                 AcadCard.hideIn(8000L)
             } else if (state == TelephonyManager.EXTRA_STATE_IDLE) {
                 lastNumber = null
                 AcadCard.hide()
                 AcadNotify.cancelIncoming(app)
+                try {
+                    val pp = app.getSharedPreferences("acad_post", Context.MODE_PRIVATE)
+                    val pAt = pp.getLong("at", 0L)
+                    val pAns = pp.getLong("ans", 0L)
+                    val pTitle = pp.getString("title", "") ?: ""
+                    val pTag = pp.getString("tag", "") ?: ""
+                    val pMob = pp.getString("mob", "") ?: ""
+                    pp.edit().clear().apply()
+                    val cardOn = app.getSharedPreferences("acad_settings", Context.MODE_PRIVATE)
+                        .getBoolean("post_card", true)
+                    val nowMs = System.currentTimeMillis()
+                    if (cardOn && pAt > 0L && nowMs - pAt < 3600000L && pTitle.isNotBlank()) {
+                        val answeredCall = pAns >= pAt
+                        val sec = if (answeredCall) ((nowMs - pAns) / 1000L).toInt() else 0
+                        val line = if (answeredCall) {
+                            "✅ پایان تماس · مدت " + (sec / 60) + ":" + String.format(Locale.US, "%02d", sec % 60)
+                        } else {
+                            "📵 تماس بی‌پاسخ"
+                        }
+                        Thread {
+                            try {
+                                Thread.sleep(500L)
+                                AcadCard.show(
+                                    app, pTitle, if (pTag.isBlank()) null else pTag,
+                                    listOf(AcadCard.Line(line, if (answeredCall) AcadCard.TEXT else AcadCard.AMBER)),
+                                    if (answeredCall) AcadCard.GREEN else AcadCard.RED,
+                                    pMob, 15000L, emptyList()
+                                )
+                            } catch (e: Throwable) {
+                            }
+                        }.start()
+                    }
+                } catch (e: Throwable) {
+                }
                 val missed = AcadMissed.finish(app)
                 if (missed != null) {
                     AcadNotify.missed(app, missed)
@@ -2061,6 +2140,12 @@ class AcademyCallReceiver : BroadcastReceiver() {
         }
 
         AcadMissed.ring(app, raw, n.key, shownName ?: "")
+        app.getSharedPreferences("acad_post", Context.MODE_PRIVATE).edit().clear()
+            .putLong("at", System.currentTimeMillis())
+            .putString("title", (if (has21) "\uD83C\uDFEB " else "\uD83D\uDC64 ") + (shownName ?: AcadPhone.pretty(n.key, raw)))
+            .putString("tag", label)
+            .putString("mob", mobile)
+            .apply()
 
         val matchText = when (m.status) {
             "FOUND" -> "FOUND:" + m.name
@@ -2080,6 +2165,7 @@ class AcademyCallReceiver : BroadcastReceiver() {
         val app = context.applicationContext
         AcadLog.add(app, "SIMULATE " + raw)
         val r = handleIncoming(app, raw)
+        app.getSharedPreferences("acad_post", Context.MODE_PRIVATE).edit().clear().apply()
         AcadMissed.answered(app)
         AcadCard.hideIn(8000L)
         return r
