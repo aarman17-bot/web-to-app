@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
+import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.MediaPlayer
 import android.os.Build
@@ -401,18 +402,37 @@ class BridgeAlarmReceiver : BroadcastReceiver() {
                 AppLogger.e(TAG, "Failed to hold wake lock for sound", e)
             }
 
+            // Ask other apps (e.g. a rhythm player) to lower their volume while the bell plays.
+            val audioManager = app.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            var focus: AudioFocusRequest? = null
+
             fun finish() {
                 if (finished) return
                 finished = true
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    try { focus?.let { audioManager?.abandonAudioFocusRequest(it) } } catch (_: Exception) {}
+                }
                 try { wakeLock?.release() } catch (_: Exception) {}
                 try { pending?.finish() } catch (_: Exception) {}
             }
             handler.postDelayed({ finish() }, PLAY_MAX_MS)
 
             val attrs = AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_NOTIFICATION_EVENT)
+                .setUsage(AudioAttributes.USAGE_ALARM)
                 .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
                 .build()
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                try {
+                    val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                        .setAudioAttributes(attrs)
+                        .build()
+                    focus = request
+                    audioManager?.requestAudioFocus(request)
+                } catch (e: Exception) {
+                    AppLogger.e(TAG, "Failed to request audio focus", e)
+                }
+            }
 
             // null = let Android decide (auto, or the chosen device is not connected -> phone)
             val outDev: AudioDeviceInfo? = try { findOutputDevice(app, getBellOutput(app)) } catch (_: Exception) { null }
