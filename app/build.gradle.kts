@@ -1,3 +1,4 @@
+import java.security.MessageDigest
 import java.util.Properties
 import java.util.zip.ZipFile
 import org.gradle.api.DefaultTask
@@ -495,13 +496,37 @@ abstract class BuildMuslBridgeTask : DefaultTask() {
         val work = workDir.get().asFile.apply { mkdirs() }
         val version = muslVersion.get()
         val tarball = File(work, "musl-$version.tar.gz")
-        if (!tarball.isFile) {
-            run(
-                listOf(
-                    "curl", "-fsSL", "--max-time", "180", "-o", tarball.absolutePath,
-                    "https://musl.libc.org/releases/musl-$version.tar.gz"
-                )
+        fun sha256(f: File): String =
+            MessageDigest.getInstance("SHA-256").digest(f.readBytes())
+                .joinToString("") { "%02x".format(it) }
+        val expected = if (version == "1.2.5")
+            "a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4" else null
+        fun isValid(f: File): Boolean = f.isFile && (expected == null || sha256(f) == expected)
+
+        if (!isValid(tarball)) {
+            // musl.libc.org is sometimes unreachable from CI, so try other mirrors too.
+            val urls = listOf(
+                "https://musl.libc.org/releases/musl-$version.tar.gz",
+                "https://toolchains.bootlin.com/downloads/releases/sources/musl-$version/musl-$version.tar.gz",
+                "https://deb.debian.org/debian/pool/main/m/musl/musl_$version.orig.tar.gz",
+                "https://sources.buildroot.net/musl/musl-$version.tar.gz"
             )
+            val ok = urls.any { url ->
+                tarball.delete()
+                try {
+                    run(
+                        listOf(
+                            "curl", "-fsSL", "--connect-timeout", "20", "--max-time", "180",
+                            "-o", tarball.absolutePath, url
+                        )
+                    )
+                    isValid(tarball)
+                } catch (e: GradleException) {
+                    logger.warn("musl download failed from $url")
+                    false
+                }
+            }
+            if (!ok) throw GradleException("could not download musl-$version.tar.gz from any mirror")
         }
         val src = File(work, "musl-$version")
         src.deleteRecursively()
