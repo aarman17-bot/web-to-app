@@ -50,6 +50,22 @@ class WhatsAppAutoService : AccessibilityService() {
 
     override fun onInterrupt() {}
 
+    // The call card needs this service to draw above the lock screen.
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        instance = this
+    }
+
+    override fun onUnbind(intent: Intent?): Boolean {
+        instance = null
+        return super.onUnbind(intent)
+    }
+
+    override fun onDestroy() {
+        instance = null
+        super.onDestroy()
+    }
+
     private fun doPaste(job: WhatsAppAuto.Job, pkg: String) {
         if (WhatsAppAuto.job !== job) return
         val root = rootInActiveWindow
@@ -157,6 +173,8 @@ class WhatsAppAutoService : AccessibilityService() {
     }
 
     companion object {
+        @Volatile var instance: WhatsAppAutoService? = null
+
         private val SEND_LABELS = setOf("Send", "ارسال", "إرسال", "Enviar")
         // content descriptions WhatsApp puts on the clock icon of a message that is not sent yet
         private val PENDING_LABELS = setOf("pending", "sending", "در انتظار", "در حال ارسال", "pendiente", "en attente", "قيد الانتظار")

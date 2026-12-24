@@ -990,7 +990,11 @@ object AcadCard {
 
     // While the call is active the card stays; IDLE (or the close button) removes it.
     fun keep() {
-        handler.post { handler.removeCallbacks(hideRunnable) }
+        handler.post {
+            handler.removeCallbacks(hideRunnable)
+            // the answered-call screen opens after this event, so raise the card once more
+            handler.postDelayed({ raise() }, 900L)
+        }
     }
 
     private fun removeNow() {
@@ -1017,6 +1021,22 @@ object AcadCard {
         }
     }
 
+    private var params: WindowManager.LayoutParams? = null
+
+    // Puts the same card on top again (the call screen may have been drawn over it).
+    // Does nothing if the user closed the card.
+    private fun raise() {
+        val v = view ?: return
+        val m = wm ?: return
+        val p = params ?: return
+        try {
+            m.removeViewImmediate(v)
+            m.addView(v, p)
+        } catch (e: Throwable) {
+            view = null
+        }
+    }
+
     private fun showInternal(
         app: Context,
         title: String,
@@ -1031,32 +1051,20 @@ object AcadCard {
             removeNow()
             val dm = app.resources.displayMetrics
             fun dp(v: Int): Int = (v * dm.density + 0.5f).toInt()
+            val prefs = app.getSharedPreferences("acad_card_ui", Context.MODE_PRIVATE)
+            val match = ViewGroup.LayoutParams.MATCH_PARENT
+            val wrap = ViewGroup.LayoutParams.WRAP_CONTENT
 
-            val root = LinearLayout(app)
-            root.orientation = LinearLayout.HORIZONTAL
-            root.layoutDirection = View.LAYOUT_DIRECTION_RTL
-            val bg = GradientDrawable()
-            bg.setColor(0xF01B1D24.toInt())
-            bg.cornerRadius = dp(18).toFloat()
-            root.background = bg
-
-            val bar = View(app)
-            val barBg = GradientDrawable()
-            barBg.setColor(stripe)
-            barBg.cornerRadius = dp(3).toFloat()
-            bar.background = barBg
-            val barLp = LinearLayout.LayoutParams(dp(6), ViewGroup.LayoutParams.MATCH_PARENT)
-            barLp.setMargins(0, dp(12), 0, dp(12))
-            barLp.marginStart = dp(10)
-            root.addView(bar, barLp)
-
-            val body = LinearLayout(app)
-            body.orientation = LinearLayout.VERTICAL
-            body.setPadding(dp(12), dp(10), dp(8), dp(12))
-            root.addView(body, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            fun shape(color: Int, radius: Int): GradientDrawable {
+                val g = GradientDrawable()
+                g.setColor(color)
+                g.cornerRadius = dp(radius).toFloat()
+                return g
+            }
 
             fun tv(text: String, sp: Float, color: Int, bold: Boolean): TextView {
                 val t = TextView(app)
+                // phone numbers stay left-to-right inside Persian text
                 t.text = text.replace(Regex("\\+?[0-9][0-9 ]{6,}[0-9]")) { "\u2066" + it.value + "\u2069" }
                 t.setTextColor(color)
                 t.textSize = sp
@@ -1066,83 +1074,182 @@ object AcadCard {
                 return t
             }
 
-            val header = LinearLayout(app)
-            header.orientation = LinearLayout.HORIZONTAL
-            header.layoutDirection = View.LAYOUT_DIRECTION_RTL
-            header.gravity = Gravity.CENTER_VERTICAL
-            header.addView(
-                tv(tag ?: "", 13f, 0xFFFFD54F.toInt(), false),
-                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-            )
-            val close = TextView(app)
-            close.text = "✕"
-            close.textSize = 20f
-            close.setTextColor(MUTED)
-            close.setPadding(dp(14), dp(4), dp(6), dp(4))
-            close.setOnClickListener { removeNow() }
-            header.addView(close)
-            body.addView(header)
-            body.addView(tv(title, 24f, Color.WHITE, true))
-            for (l in lines) body.addView(tv(l.text, 14f, l.color, false))
+            fun row(): LinearLayout {
+                val r = LinearLayout(app)
+                r.orientation = LinearLayout.HORIZONTAL
+                r.layoutDirection = View.LAYOUT_DIRECTION_RTL
+                r.gravity = Gravity.CENTER_VERTICAL
+                return r
+            }
 
-            // دکمه‌های ارسال سریع (لینک پنل / ثبت‌نام اینترنتی / کارت و شبا) -> باز شدن برگهٔ ارسال در اپ
+            fun column(): LinearLayout {
+                val c = LinearLayout(app)
+                c.orientation = LinearLayout.VERTICAL
+                c.layoutDirection = View.LAYOUT_DIRECTION_RTL
+                return c
+            }
+
+            val root = column()
+            val bg = shape(0xF51B1D24.toInt(), 22)
+            bg.setStroke(dp(2), stripe)
+            root.background = bg
+            root.setPadding(dp(14), dp(10), dp(14), dp(14))
+
+            // header: line type, drag area, minimize, close
+            val header = row()
+            val chip = tv(if (tag.isNullOrBlank()) "تماس" else tag, 12f, 0xFFFFD54F.toInt(), true)
+            chip.background = shape(0xFF2E3340.toInt(), 10)
+            chip.setPadding(dp(10), dp(3), dp(10), dp(3))
+            header.addView(chip, LinearLayout.LayoutParams(wrap, wrap))
+            header.addView(View(app), LinearLayout.LayoutParams(0, dp(36), 1f))
+            fun headerButton(label: String): TextView {
+                val b = tv(label, 18f, MUTED, true)
+                b.gravity = Gravity.CENTER
+                header.addView(b, LinearLayout.LayoutParams(dp(44), dp(36)))
+                return b
+            }
+            val mini = headerButton("—")
+            headerButton("✕").setOnClickListener { removeNow() }
+            root.addView(header)
+
+            // identity: initial in a colored circle + name
+            val id = row()
+            val avatar = tv(title.firstOrNull { it.isLetter() }?.toString() ?: "#", 20f, Color.WHITE, true)
+            avatar.gravity = Gravity.CENTER
+            avatar.background = shape(stripe, 23)
+            id.addView(avatar, LinearLayout.LayoutParams(dp(46), dp(46)))
+            val name = tv(title, 21f, Color.WHITE, true)
+            val nameLp = LinearLayout.LayoutParams(0, wrap, 1f)
+            nameLp.marginStart = dp(12)
+            id.addView(name, nameLp)
+            root.addView(id)
+            id.setOnClickListener {
+                if (!openPhone.isNullOrBlank()) {
+                    removeNow()
+                    openApp(app, openPhone)
+                }
+            }
+
+            val details = column()
+            root.addView(details, LinearLayout.LayoutParams(match, wrap))
+
+            // information box; earlier calls are folded until asked for
+            val cut = lines.indexOfFirst { it.text.startsWith("🕘") }
+            val main = if (cut < 0) lines else lines.subList(0, cut)
+            fun box(list: List<Line>): LinearLayout {
+                val b = column()
+                b.background = shape(0xFF242833.toInt(), 14)
+                b.setPadding(dp(12), dp(8), dp(12), dp(8))
+                for (l in list) b.addView(tv(l.text, 14f, l.color, false), LinearLayout.LayoutParams(match, wrap))
+                return b
+            }
+            fun spaced(): LinearLayout.LayoutParams {
+                val p = LinearLayout.LayoutParams(match, wrap)
+                p.topMargin = dp(8)
+                return p
+            }
+            if (main.isNotEmpty()) details.addView(box(main), spaced())
+            if (cut >= 0) {
+                val history = box(lines.subList(cut + 1, lines.size))
+                history.visibility = View.GONE
+                val toggle = tv("🕘 تماس‌های قبلی ▾", 13f, MUTED, false)
+                toggle.setPadding(dp(4), dp(8), dp(4), dp(2))
+                toggle.setOnClickListener {
+                    history.visibility = if (history.visibility == View.GONE) View.VISIBLE else View.GONE
+                }
+                details.addView(toggle)
+                details.addView(history, spaced())
+            }
+
+            // quick actions: equal tiles, three per row
             if (actions.isNotEmpty() && !openPhone.isNullOrBlank()) {
                 for (chunk in actions.chunked(3)) {
-                val row = LinearLayout(app)
-                row.orientation = LinearLayout.HORIZONTAL
-                row.layoutDirection = View.LAYOUT_DIRECTION_RTL
-                for ((label, code) in chunk) {
-                    val b = TextView(app)
-                    b.text = label
-                    b.textSize = 13f
-                    b.setTextColor(Color.WHITE)
-                    b.gravity = Gravity.CENTER
-                    b.minHeight = dp(40)
-                    b.setPadding(dp(10), dp(7), dp(10), dp(7))
-                    val bb = GradientDrawable()
-                    bb.setColor(0xFF2E3340.toInt())
-                    bb.cornerRadius = dp(14).toFloat()
-                    b.background = bb
-                    b.setOnClickListener {
-                        removeNow()
-                        openApp(app, openPhone, code)
+                    val r = row()
+                    for ((label, code) in chunk) {
+                        val b = tv(label.replaceFirst(" ", "\n"), 12f, Color.WHITE, false)
+                        b.gravity = Gravity.CENTER
+                        b.background = shape(0xFF2E3340.toInt(), 14)
+                        b.setPadding(dp(4), dp(8), dp(4), dp(8))
+                        b.setOnClickListener {
+                            removeNow()
+                            openApp(app, openPhone, code)
+                        }
+                        val p = LinearLayout.LayoutParams(0, match, 1f)
+                        p.setMargins(dp(3), 0, dp(3), 0)
+                        r.addView(b, p)
                     }
-                    val blp = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-                    blp.setMargins(dp(3), dp(8), dp(3), 0)
-                    row.addView(b, blp)
-                }
-                body.addView(row)
+                    for (i in chunk.size until 3) {
+                        val p = LinearLayout.LayoutParams(0, 1, 1f)
+                        p.setMargins(dp(3), 0, dp(3), 0)
+                        r.addView(View(app), p)
+                    }
+                    details.addView(r, spaced())
                 }
             }
 
-            root.setOnClickListener {
-                removeNow()
-                if (!openPhone.isNullOrBlank()) openApp(app, openPhone)
+            mini.setOnClickListener {
+                val closed = details.visibility == View.GONE
+                details.visibility = if (closed) View.VISIBLE else View.GONE
+                mini.text = if (closed) "—" else "▢"
             }
 
+            val locked = app.getSystemService(android.app.KeyguardManager::class.java)?.isKeyguardLocked == true
+            val svc = if (locked) WhatsAppAutoService.instance else null
             @Suppress("DEPRECATION")
-            val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val type = if (svc != null) {
+                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
             } else {
                 WindowManager.LayoutParams.TYPE_PHONE
             }
+            @Suppress("DEPRECATION")
             val lp = WindowManager.LayoutParams(
                 dm.widthPixels - dp(24),
-                ViewGroup.LayoutParams.WRAP_CONTENT,
+                wrap,
                 type,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                     WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                    WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED,
                 PixelFormat.TRANSLUCENT
             )
             lp.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            lp.y = (dm.heightPixels * 0.22f).toInt()
+            lp.y = prefs.getInt("y", (dm.heightPixels * 0.18f).toInt())
+                .coerceIn(0, (dm.heightPixels * 0.6f).toInt())
 
-            val manager = app.getSystemService(WindowManager::class.java)
+            val manager = (svc ?: app).getSystemService(WindowManager::class.java)
+
+            // drag the header up or down; the position is remembered
+            var startY = 0
+            var touchY = 0f
+            header.setOnTouchListener { _, e ->
+                when (e.action) {
+                    android.view.MotionEvent.ACTION_DOWN -> {
+                        startY = lp.y
+                        touchY = e.rawY
+                    }
+                    android.view.MotionEvent.ACTION_MOVE -> {
+                        lp.y = (startY + (e.rawY - touchY).toInt()).coerceIn(0, (dm.heightPixels * 0.6f).toInt())
+                        try {
+                            manager.updateViewLayout(root, lp)
+                        } catch (t: Throwable) {
+                        }
+                    }
+                    android.view.MotionEvent.ACTION_UP -> prefs.edit().putInt("y", lp.y).apply()
+                }
+                true
+            }
+
             manager.addView(root, lp)
             wm = manager
             view = root
+            params = lp
             handler.postDelayed(hideRunnable, timeoutMs)
+            handler.postDelayed({ if (view === root) raise() }, 1200L)
+            // this line tells why a card was not visible
+            AcadLog.add(app, "CARD DRAWN locked=" + locked + " acc=" + (WhatsAppAutoService.instance != null))
+            if (locked && svc == null) return "LOCKED"
             return "POSTED"
         } catch (e: Throwable) {
             val msg = "ERROR:" + e.javaClass.simpleName + ":" + (e.message ?: "").replace("\n", " ").take(80)
@@ -1245,6 +1352,7 @@ object AcadNotify {
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
                 .setAutoCancel(true)
                 .setTimeoutAfter(60000L)
+                .setVisibility(1) // readable on the lock screen
             if (!tag.isNullOrBlank()) b.setSubText(tag)
             val pi = openIntent(c, phone, 1)
             if (pi != null) b.setContentIntent(pi)
@@ -2059,6 +2167,10 @@ class AcademyCallReceiver : BroadcastReceiver() {
             emptyList()
         }
         val r = AcadCard.show(app, title, tag, lines, stripe, mobile, 3 * 3600000L, acts)
+        if (r == "LOCKED") {
+            // Accessibility service is off: the card waits under the lock screen, so also notify.
+            AcadNotify.incoming(app, title, tag, lines.joinToString("\n") { it.text }, mobile)
+        }
         if (r == "NOPERM" || r.startsWith("ERROR")) {
             AcadNotify.incoming(app, title, tag, lines.joinToString("\n") { it.text }, mobile)
             return if (r == "NOPERM") "NOTIF" else "NOTIF(" + r + ")"
