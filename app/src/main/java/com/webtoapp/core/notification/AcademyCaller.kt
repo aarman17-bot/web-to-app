@@ -988,6 +988,11 @@ object AcadCard {
         }
     }
 
+    // While the call is active the card stays; IDLE (or the close button) removes it.
+    fun keep() {
+        handler.post { handler.removeCallbacks(hideRunnable) }
+    }
+
     private fun removeNow() {
         handler.removeCallbacks(hideRunnable)
         try {
@@ -1052,7 +1057,7 @@ object AcadCard {
 
             fun tv(text: String, sp: Float, color: Int, bold: Boolean): TextView {
                 val t = TextView(app)
-                t.text = text
+                t.text = text.replace(Regex("\\+?[0-9][0-9 ]{6,}[0-9]")) { "\u2066" + it.value + "\u2069" }
                 t.setTextColor(color)
                 t.textSize = sp
                 if (bold) t.typeface = Typeface.DEFAULT_BOLD
@@ -1061,7 +1066,22 @@ object AcadCard {
                 return t
             }
 
-            if (!tag.isNullOrBlank()) body.addView(tv(tag, 13f, 0xFFFFD54F.toInt(), false))
+            val header = LinearLayout(app)
+            header.orientation = LinearLayout.HORIZONTAL
+            header.layoutDirection = View.LAYOUT_DIRECTION_RTL
+            header.gravity = Gravity.CENTER_VERTICAL
+            header.addView(
+                tv(tag ?: "", 13f, 0xFFFFD54F.toInt(), false),
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            )
+            val close = TextView(app)
+            close.text = "✕"
+            close.textSize = 20f
+            close.setTextColor(MUTED)
+            close.setPadding(dp(14), dp(4), dp(6), dp(4))
+            close.setOnClickListener { removeNow() }
+            header.addView(close)
+            body.addView(header)
             body.addView(tv(title, 24f, Color.WHITE, true))
             for (l in lines) body.addView(tv(l.text, 14f, l.color, false))
 
@@ -1094,17 +1114,6 @@ object AcadCard {
                 body.addView(row)
                 }
             }
-
-            val close = TextView(app)
-            close.text = "✕"
-            close.textSize = 20f
-            close.setTextColor(MUTED)
-            close.setPadding(dp(14), dp(8), dp(14), dp(8))
-            close.setOnClickListener { removeNow() }
-            root.addView(
-                close,
-                LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-            )
 
             root.setOnClickListener {
                 removeNow()
@@ -1948,7 +1957,7 @@ class AcademyCallReceiver : BroadcastReceiver() {
                 app.getSharedPreferences("acad_post", Context.MODE_PRIVATE).edit()
                     .putLong("ans", System.currentTimeMillis()).apply()
                 AcadNotify.cancelIncoming(app)
-                AcadCard.hideIn(8000L)
+                AcadCard.keep()
             } else if (state == TelephonyManager.EXTRA_STATE_IDLE) {
                 lastNumber = null
                 AcadCard.hide()
@@ -2049,7 +2058,7 @@ class AcademyCallReceiver : BroadcastReceiver() {
         } else {
             emptyList()
         }
-        val r = AcadCard.show(app, title, tag, lines, stripe, mobile, 60000L, acts)
+        val r = AcadCard.show(app, title, tag, lines, stripe, mobile, 3 * 3600000L, acts)
         if (r == "NOPERM" || r.startsWith("ERROR")) {
             AcadNotify.incoming(app, title, tag, lines.joinToString("\n") { it.text }, mobile)
             return if (r == "NOPERM") "NOTIF" else "NOTIF(" + r + ")"
